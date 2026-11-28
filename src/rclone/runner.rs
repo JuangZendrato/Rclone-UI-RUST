@@ -89,7 +89,7 @@ pub async fn run_transfer(
         Err(err) => {
             let _ = sender
                 .send(RunnerEvent::FailedToStart(format!(
-                    "Gagal menjalankan rclone: {err}"
+                    "Failed to start rclone: {err}"
                 )))
                 .await;
             return;

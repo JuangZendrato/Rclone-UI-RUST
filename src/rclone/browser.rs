@@ -30,13 +30,13 @@ pub struct LsEntry {
 pub enum BrowserError {
     #[error("{0}")]
     RcloneMissing(String),
-    #[error("Permintaan ke rclone timeout (> 20 detik). Periksa koneksi atau autentikasi remote.")]
+    #[error("Request to rclone timed out (> 20s). Check your connection or remote authentication.")]
     Timeout,
-    #[error("Gagal menjalankan rclone: {0}")]
+    #[error("Failed to run rclone: {0}")]
     Io(#[from] std::io::Error),
     #[error("rclone error: {0}")]
     RcloneFailed(String),
-    #[error("Gagal mem-parsing output JSON lsjson: {0}")]
+    #[error("Failed to parse rclone lsjson output: {0}")]
     Parse(#[from] serde_json::Error),
 }
 
@@ -204,6 +204,25 @@ async fn list_local_path(path: PathBuf) -> Result<Vec<LsEntry>, BrowserError> {
     Ok(entries)
 }
 
+/// Filters directory entries according to `show_hidden` (hides dotfiles when false).
+pub fn filter_entries(entries: &[LsEntry], show_hidden: bool) -> Vec<&LsEntry> {
+    entries
+        .iter()
+        .filter(|e| show_hidden || !e.name.starts_with('.'))
+        .collect()
+}
+
+/// Joins an optional new subfolder onto `current_path` for the Remote Folder Picker,
+/// trimming whitespace and extra slashes.
+pub fn join_remote_picker_path(current_path: &str, new_subfolder: &str) -> String {
+    let clean_sub = new_subfolder.trim().trim_matches('/');
+    if clean_sub.is_empty() {
+        current_path.to_string()
+    } else {
+        join_path(current_path, clean_sub)
+    }
+}
+
 fn sort_entries(entries: &mut [LsEntry]) {
     entries.sort_by(|a, b| {
         b.is_dir
@@ -244,5 +263,32 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert!(entries[0].is_dir);
         assert_eq!(entries[1].size, 42);
+    }
+
+    #[test]
+    fn filters_hidden_entries_and_joins_picker_subfolder() {
+        let entries = vec![
+            LsEntry {
+                path: ".config".into(),
+                name: ".config".into(),
+                size: 0,
+                mod_time: String::new(),
+                is_dir: true,
+            },
+            LsEntry {
+                path: "Documents".into(),
+                name: "Documents".into(),
+                size: 0,
+                mod_time: String::new(),
+                is_dir: true,
+            },
+        ];
+        assert_eq!(filter_entries(&entries, false).len(), 1);
+        assert_eq!(filter_entries(&entries, true).len(), 2);
+        assert_eq!(
+            join_remote_picker_path("goog:Backup", " /2026/ "),
+            "goog:Backup/2026"
+        );
+        assert_eq!(join_remote_picker_path("goog:", "  "), "goog:");
     }
 }

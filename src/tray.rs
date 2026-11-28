@@ -16,18 +16,18 @@ pub struct TrayHandle {
     _tray: TrayIcon,
 }
 
-/// Creates a 32x32 RGBA tray icon with `Tampilkan Jendela` and `Keluar` menu items.
+/// Creates a 32x32 RGBA tray icon with `Show Window` and `Quit` menu items.
 pub fn init_tray() -> Result<(TrayHandle, String, String), String> {
-    let show_item = MenuItem::new("Tampilkan Jendela", true, None);
-    let quit_item = MenuItem::new("Keluar", true, None);
+    let show_item = MenuItem::new("Show Window", true, None);
+    let quit_item = MenuItem::new("Quit", true, None);
     let show_id = show_item.id().0.clone();
     let quit_id = quit_item.id().0.clone();
 
     let menu = Menu::new();
     menu.append(&show_item)
-        .map_err(|e| format!("Gagal menambah menu tray: {e}"))?;
+        .map_err(|e| format!("Failed to add tray menu item: {e}"))?;
     menu.append(&quit_item)
-        .map_err(|e| format!("Gagal menambah menu tray: {e}"))?;
+        .map_err(|e| format!("Failed to add tray menu item: {e}"))?;
 
     let icon = build_tray_icon()?;
     let tray = TrayIconBuilder::new()
@@ -35,7 +35,7 @@ pub fn init_tray() -> Result<(TrayHandle, String, String), String> {
         .with_tooltip("Rclone UI RUST")
         .with_icon(icon)
         .build()
-        .map_err(|e| format!("Gagal membuat system tray (ksni): {e}"))?;
+        .map_err(|e| format!("Failed to create system tray (ksni): {e}"))?;
 
     Ok((TrayHandle { _tray: tray }, show_id, quit_id))
 }

@@ -16,11 +16,11 @@ pub enum ScheduleKind {
 }
 
 impl ScheduleKind {
-    /// Human-readable Indonesian summary of the schedule cadence.
+    /// Human-readable English summary of the schedule cadence.
     pub fn label(self) -> String {
         match self {
-            Self::Interval { minutes } => format!("Setiap {minutes} menit"),
-            Self::Daily { hour, minute } => format!("Harian pukul {hour:02}:{minute:02}"),
+            Self::Interval { minutes } => format!("Every {minutes} min"),
+            Self::Daily { hour, minute } => format!("Daily at {hour:02}:{minute:02}"),
         }
     }
 }
@@ -122,22 +122,22 @@ pub fn try_compute_next_run(kind: ScheduleKind, now: DateTime<Utc>) -> Result<Da
     match kind {
         ScheduleKind::Interval { minutes } => {
             if minutes == 0 {
-                return Err("Interval minimal 1 menit.".to_string());
+                return Err("Interval must be at least 1 minute.".to_string());
             }
             let mins = i64::try_from(minutes)
-                .map_err(|_| "Interval menit terlalu besar.".to_string())?;
+                .map_err(|_| "Interval minutes value is too large.".to_string())?;
             let delta = TimeDelta::try_minutes(mins)
-                .ok_or_else(|| "Interval menit melebihi batas maksimum.".to_string())?;
+                .ok_or_else(|| "Interval minutes exceeds maximum supported duration.".to_string())?;
             now.checked_add_signed(delta)
-                .ok_or_else(|| "Waktu jadwal berikutnya melampaui batas tanggal.".to_string())
+                .ok_or_else(|| "Next scheduled run time exceeds valid date range.".to_string())
         }
         ScheduleKind::Daily { hour, minute } => {
             if hour > 23 || minute > 59 {
-                return Err("Jam (0–23) atau menit (0–59) tidak valid.".to_string());
+                return Err("Hour must be 0–23 and minute must be 0–59.".to_string());
             }
             let local_now = now.with_timezone(&Local);
             let target_time = NaiveTime::from_hms_opt(u32::from(hour), u32::from(minute), 0)
-                .ok_or_else(|| "Jam atau menit jadwal harian tidak valid.".to_string())?;
+                .ok_or_else(|| "Invalid daily schedule time.".to_string())?;
 
             for day_offset in 0..=7 {
                 let Some(date) = local_now.date_naive().checked_add_days(chrono::Days::new(day_offset)) else {
@@ -150,7 +150,7 @@ pub fn try_compute_next_run(kind: ScheduleKind, now: DateTime<Utc>) -> Result<Da
                     }
                 }
             }
-            Err("Tidak dapat menentukan waktu jadwal harian berikutnya.".to_string())
+            Err("Could not determine the next daily run time.".to_string())
         }
     }
 }
@@ -173,15 +173,15 @@ pub fn schedules_file_path() -> Option<PathBuf> {
 /// parse errors are surfaced so callers never overwrite a corrupted `schedules.json`.
 pub fn load_schedules_sync() -> Result<Vec<ScheduledJob>, String> {
     let Some(path) = schedules_file_path() else {
-        return Err("Tidak dapat menentukan direktori konfigurasi XDG.".to_string());
+        return Err("Unable to determine XDG config directory.".to_string());
     };
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(format!("Gagal membaca {}: {err}", path.display())),
+        Err(err) => return Err(format!("Failed to read {}: {err}", path.display())),
     };
     serde_json::from_slice(&bytes)
-        .map_err(|err| format!("Format {} rusak/tidak valid: {err}", path.display()))
+        .map_err(|err| format!("Invalid JSON in {}: {err}", path.display()))
 }
 
 fn save_lock() -> &'static tokio::sync::Mutex<u64> {
@@ -197,21 +197,21 @@ pub async fn save_schedules(seq: u64, jobs: Vec<ScheduledJob>) -> Result<(), Str
     }
 
     let path = schedules_file_path()
-        .ok_or_else(|| "Tidak dapat menentukan direktori konfigurasi XDG.".to_string())?;
+        .ok_or_else(|| "Unable to determine XDG config directory.".to_string())?;
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
-            .map_err(|e| format!("Gagal membuat folder konfigurasi: {e}"))?;
+            .map_err(|e| format!("Failed to create config directory: {e}"))?;
     }
     let tmp_path = path.with_extension("json.tmp");
     let data = serde_json::to_vec_pretty(&jobs)
-        .map_err(|e| format!("Gagal serialisasi jadwal: {e}"))?;
+        .map_err(|e| format!("Failed to serialize schedules: {e}"))?;
     tokio::fs::write(&tmp_path, data)
         .await
-        .map_err(|e| format!("Gagal menulis file jadwal sementara: {e}"))?;
+        .map_err(|e| format!("Failed to write temporary schedule file: {e}"))?;
     tokio::fs::rename(&tmp_path, &path)
         .await
-        .map_err(|e| format!("Gagal menyimpan schedules.json: {e}"))?;
+        .map_err(|e| format!("Failed to save schedules.json: {e}"))?;
     *last_seq = seq;
     Ok(())
 }

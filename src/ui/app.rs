@@ -1,14 +1,14 @@
 //! Main application state, Elm update loop, Top Bar, and daemon/tray lifecycle.
 
 use crate::rclone::browser::{self, LsEntry};
-use crate::rclone::command::{is_bare_remote_root, TransferMode, TransferRequest};
+use crate::rclone::command::{is_destructive_bare_root, TransferMode, TransferRequest};
 use crate::rclone::log_parser::{ParsedLine, RcloneStats};
 use crate::rclone::runner::{self, RunnerEvent};
 use crate::scheduler::model::{
     load_schedules_sync, save_schedules, try_compute_next_run, ScheduleKind, ScheduledJob,
 };
 use crate::tray::{self, TrayAction, TrayHandle};
-use crate::ui::{browser_view, monitor_view, scheduler_view, transfer_view};
+use crate::ui::{browser_view, monitor_view, scheduler_view, theme, transfer_view};
 use chrono::{DateTime, Local, Utc};
 use iced::widget::{button, column, container, row, rule, text};
 use iced::{window, Alignment, Background, Border, Color, Element, Length, Subscription, Task, Theme};
@@ -18,6 +18,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 pub const MAX_LOG_ENTRIES: usize = 5_000;
+const MAX_SUMMARY_HIGHLIGHTS: usize = 5;
 
 /// Primary navigation tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +58,39 @@ pub struct ActiveTransfer {
     pub stats: RcloneStats,
     pub schedule_id: Option<Uuid>,
     pub schedule_revision: Option<u64>,
+    pub recent_highlights: VecDeque<String>,
     pub cancel_tx: watch::Sender<bool>,
+}
+
+/// Summary of the most recently completed transfer/dry-run shown inline on Transfer.
+#[derive(Debug, Clone)]
+pub struct RunSummary {
+    pub dry_run: bool,
+    pub success: bool,
+    pub cancelled: bool,
+    pub headline: String,
+    pub schedule_name: Option<String>,
+    pub highlights: Vec<String>,
+}
+
+/// Target field for the inline Remote Folder Picker modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemotePickerTarget {
+    TransferSource,
+    TransferDest,
+    ScheduleSource(u64),
+    ScheduleDest(u64),
+}
+
+/// Inline modal state for picking a Cloud Remote folder (reusing `App.remotes` and `App.browser_cache`).
+#[derive(Debug, Clone)]
+pub struct RemotePickerModal {
+    pub target: RemotePickerTarget,
+    pub selected_remote: Option<String>,
+    pub current_path: String,
+    pub new_subfolder_name: String,
+    pub loading: bool,
+    pub error: Option<String>,
 }
 
 /// Loading state for the Remote & Local Browser tab.
@@ -133,11 +166,15 @@ pub struct App {
     pub source_input: String,
     pub destination_input: String,
     pub mode: TransferMode,
+    pub show_raw_command: bool,
     pub transfer_error: Option<String>,
     pub confirm_modal: Option<ConfirmModal>,
+    pub remote_picker: Option<RemotePickerModal>,
+    pub remote_picker_request_id: u64,
 
     // Active job & logs
     pub active_transfer: Option<ActiveTransfer>,
+    pub last_run_summary: Option<RunSummary>,
     pub logs: VecDeque<LogEntry>,
     pub log_filter: LogFilter,
     pub last_status_banner: Option<String>,
@@ -152,10 +189,12 @@ pub struct App {
     pub browser_state: BrowserLoadState,
     pub browser_cache: HashMap<String, Vec<LsEntry>>,
     pub browser_request_id: u64,
+    pub show_hidden_files: bool,
 
     // Scheduler tab state
     pub schedules: Vec<ScheduledJob>,
     pub schedule_form: Option<ScheduleForm>,
+    pub schedule_form_seq: u64,
     pub scheduler_status: Option<String>,
     pub schedule_load_error: Option<String>,
     pub schedule_save_seq: u64,
@@ -184,8 +223,23 @@ pub enum Message {
     DestinationFolderPicked(Option<String>),
     RequestDryRun,
     RequestRun,
+    ToggleRawCommand,
+    DismissRunSummary,
     ConfirmModalProceed,
     ConfirmModalCancel,
+    OpenRemotePicker(RemotePickerTarget),
+    RemotePickerSelectRemote(String),
+    RemotePickerNavigate(String),
+    RemotePickerUp,
+    RemotePickerRefresh,
+    RemotePickerNewFolderChanged(String),
+    RemotePickerLoaded {
+        request_id: u64,
+        path: String,
+        result: Result<Vec<LsEntry>, String>,
+    },
+    RemotePickerConfirm,
+    RemotePickerCancel,
     StopActiveTransfer,
     RunnerEvent(RunnerEvent),
 
@@ -196,6 +250,7 @@ pub enum Message {
     NavigateTo(String),
     NavigateUp,
     RefreshBrowser,
+    ToggleShowHiddenFiles,
     BrowserLoaded {
         request_id: u64,
         path: String,
@@ -217,6 +272,10 @@ pub enum Message {
     OpenNewScheduleForm,
     OpenEditScheduleForm(Uuid),
     CloseScheduleForm,
+    PickScheduleSourceLocal,
+    PickScheduleDestLocal,
+    ScheduleSourcePicked(u64, Option<String>),
+    ScheduleDestPicked(u64, Option<String>),
     ScheduleFormName(String),
     ScheduleFormSource(String),
     ScheduleFormDestination(String),
@@ -244,7 +303,7 @@ impl App {
             logs.push_back(LogEntry {
                 timestamp: now_hms(),
                 level: "warn".to_string(),
-                message: format!("System tray tidak aktif: {warn}"),
+                message: format!("System tray inactive: {warn}"),
                 dry_run: false,
             });
         }
@@ -262,9 +321,13 @@ impl App {
             source_input: String::new(),
             destination_input: String::new(),
             mode: TransferMode::Copy,
+            show_raw_command: false,
             transfer_error: None,
             confirm_modal: None,
+            remote_picker: None,
+            remote_picker_request_id: 0,
             active_transfer: None,
+            last_run_summary: None,
             logs,
             log_filter: LogFilter::All,
             last_status_banner: None,
@@ -277,8 +340,10 @@ impl App {
             browser_state: BrowserLoadState::Idle,
             browser_cache: HashMap::new(),
             browser_request_id: 1,
+            show_hidden_files: false,
             schedules,
             schedule_form: None,
+            schedule_form_seq: 0,
             scheduler_status,
             schedule_load_error,
             schedule_save_seq: 0,
@@ -308,14 +373,14 @@ impl App {
     pub fn title(&self, _window: window::Id) -> String {
         if let Some(active) = &self.active_transfer {
             let tag = if active.dry_run { " [DRY-RUN]" } else { "" };
-            format!("Rclone UI RUST — AKTIF{tag} (PID {})", active.pid)
+            format!("Rclone UI RUST — ACTIVE{tag} (PID {})", active.pid)
         } else {
             "Rclone UI RUST".to_string()
         }
     }
 
     pub fn theme(&self, _window: window::Id) -> Theme {
-        Theme::Dark
+        theme::app_theme()
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -362,7 +427,7 @@ impl App {
                     if has_active {
                         self.cancel_active_if_any();
                         self.last_status_banner = Some(
-                            "MENGHENTIKAN — Menunggu rclone berhenti sebelum keluar...".to_string(),
+                            "STOPPING — Waiting for rclone to stop before exiting...".to_string(),
                         );
                     }
                     Task::none()
@@ -387,7 +452,7 @@ impl App {
                     if has_active {
                         self.cancel_active_if_any();
                         self.last_status_banner = Some(
-                            "MENGHENTIKAN — Menunggu rclone berhenti sebelum keluar...".to_string(),
+                            "STOPPING — Waiting for rclone to stop before exiting...".to_string(),
                         );
                     }
                     Task::none()
@@ -443,6 +508,12 @@ impl App {
                 self.start_transfer(req, None)
             }
             Message::RequestRun => {
+                if self.active_transfer.is_some() {
+                    let msg = "A transfer is already running. Wait for it to finish or click Stop first.";
+                    self.transfer_error = Some(msg.to_string());
+                    self.push_log("warn", msg, false);
+                    return Task::none();
+                }
                 let req = TransferRequest {
                     source: self.source_input.clone(),
                     destination: self.destination_input.clone(),
@@ -455,7 +526,11 @@ impl App {
                 }
                 if req.mode.is_destructive() {
                     self.confirm_modal = Some(ConfirmModal {
-                        bare_remote_warning: is_bare_remote_root(&req.destination),
+                        bare_remote_warning: is_destructive_bare_root(
+                            req.mode,
+                            &req.source,
+                            &req.destination,
+                        ),
                         action: ConfirmAction::StartTransfer {
                             request: req.clone(),
                             schedule_id: None,
@@ -466,6 +541,14 @@ impl App {
                 } else {
                     self.start_transfer(req, None)
                 }
+            }
+            Message::ToggleRawCommand => {
+                self.show_raw_command = !self.show_raw_command;
+                Task::none()
+            }
+            Message::DismissRunSummary => {
+                self.last_run_summary = None;
+                Task::none()
             }
             Message::ConfirmModalProceed => {
                 if let Some(modal) = self.confirm_modal.take() {
@@ -497,12 +580,132 @@ impl App {
                 self.confirm_modal = None;
                 Task::none()
             }
+            Message::OpenRemotePicker(target) => {
+                if self.confirm_modal.is_some() {
+                    return Task::none();
+                }
+                self.open_remote_picker(target)
+            }
+            Message::RemotePickerSelectRemote(remote) => {
+                let path = format!("{remote}:");
+                self.load_remote_picker_path(Some(remote), path, false)
+            }
+            Message::RemotePickerNavigate(path) => {
+                let selected = self
+                    .remote_picker
+                    .as_ref()
+                    .and_then(|p| p.selected_remote.clone());
+                self.load_remote_picker_path(selected, path, false)
+            }
+            Message::RemotePickerUp => {
+                let next = self
+                    .remote_picker
+                    .as_ref()
+                    .and_then(|p| browser::parent_path(&p.current_path))
+                    .map(|parent| {
+                        let sel = self
+                            .remote_picker
+                            .as_ref()
+                            .and_then(|p| p.selected_remote.clone());
+                        (sel, parent)
+                    });
+                if let Some((sel, parent)) = next {
+                    self.load_remote_picker_path(sel, parent, false)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::RemotePickerRefresh => {
+                let current = self
+                    .remote_picker
+                    .as_ref()
+                    .map(|p| (p.selected_remote.clone(), p.current_path.clone()));
+                if let Some((sel, path)) = current {
+                    if !path.is_empty() {
+                        return self.load_remote_picker_path(sel, path, true);
+                    }
+                }
+                Task::none()
+            }
+            Message::RemotePickerNewFolderChanged(name) => {
+                if let Some(picker) = &mut self.remote_picker {
+                    picker.new_subfolder_name = name;
+                }
+                Task::none()
+            }
+            Message::RemotePickerLoaded {
+                request_id,
+                path,
+                result,
+            } => {
+                if request_id != self.remote_picker_request_id {
+                    return Task::none();
+                }
+                let Some(picker) = &mut self.remote_picker else {
+                    return Task::none();
+                };
+                picker.loading = false;
+                match result {
+                    Ok(entries) => {
+                        picker.current_path = path.clone();
+                        picker.error = None;
+                        self.browser_cache.insert(path, entries);
+                    }
+                    Err(err) => {
+                        picker.error = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            Message::RemotePickerConfirm => {
+                let Some(picker) = self.remote_picker.take() else {
+                    return Task::none();
+                };
+                if picker.selected_remote.is_none() || picker.current_path.is_empty() {
+                    return Task::none();
+                }
+                let final_path = browser::join_remote_picker_path(
+                    &picker.current_path,
+                    &picker.new_subfolder_name,
+                );
+                match picker.target {
+                    RemotePickerTarget::TransferSource => {
+                        self.source_input = final_path;
+                        self.transfer_error = None;
+                    }
+                    RemotePickerTarget::TransferDest => {
+                        self.destination_input = final_path;
+                        self.transfer_error = None;
+                    }
+                    RemotePickerTarget::ScheduleSource(seq) => {
+                        if seq == self.schedule_form_seq {
+                            if let Some(form) = &mut self.schedule_form {
+                                form.source = final_path;
+                                form.error = None;
+                            }
+                        }
+                    }
+                    RemotePickerTarget::ScheduleDest(seq) => {
+                        if seq == self.schedule_form_seq {
+                            if let Some(form) = &mut self.schedule_form {
+                                form.destination = final_path;
+                                form.error = None;
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::RemotePickerCancel => {
+                self.remote_picker = None;
+                Task::none()
+            }
             Message::StopActiveTransfer => {
                 let dry_run = self.active_transfer.as_ref().is_some_and(|a| a.dry_run);
                 self.cancel_active_if_any();
                 self.push_log(
                     "warn",
-                    "Mengirim sinyal hentikan (SIGTERM) ke rclone...",
+                    "Sending stop signal (SIGTERM) to rclone...",
                     dry_run,
                 );
                 Task::none()
@@ -525,8 +728,26 @@ impl App {
                 }
                 self.remotes_loading = false;
                 match res {
-                    Ok(list) => self.remotes = list,
-                    Err(err) => self.push_log("error", format!("Gagal memuat daftar remote: {err}"), false),
+                    Ok(list) => {
+                        self.remotes = list;
+                        if let Some(picker) = &self.remote_picker {
+                            if picker.selected_remote.is_none() {
+                                if let Some(first) = self.remotes.first().cloned() {
+                                    let path = format!("{first}:");
+                                    return self.load_remote_picker_path(Some(first), path, false);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.push_log("error", format!("Failed to load remotes: {err}"), false);
+                        if let Some(picker) = &mut self.remote_picker {
+                            if picker.selected_remote.is_none() {
+                                picker.loading = false;
+                                picker.error = Some(format!("Failed to load remotes: {err}"));
+                            }
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -563,6 +784,10 @@ impl App {
                 self.browser_request_id += 1;
                 self.browser_state = BrowserLoadState::Loading;
                 self.fetch_browser_task(target, self.browser_request_id)
+            }
+            Message::ToggleShowHiddenFiles => {
+                self.show_hidden_files = !self.show_hidden_files;
+                Task::none()
             }
             Message::BrowserLoaded {
                 request_id,
@@ -651,7 +876,11 @@ impl App {
                     }
                     if req.mode.is_destructive() {
                         self.confirm_modal = Some(ConfirmModal {
-                            bare_remote_warning: is_bare_remote_root(&req.destination),
+                            bare_remote_warning: is_destructive_bare_root(
+                                req.mode,
+                                &req.source,
+                                &req.destination,
+                            ),
                             action: ConfirmAction::StartTransfer {
                                 request: req.clone(),
                                 schedule_id: Some(id),
@@ -669,6 +898,7 @@ impl App {
                 self.save_schedules_task()
             }
             Message::OpenNewScheduleForm => {
+                self.schedule_form_seq += 1;
                 self.schedule_form = Some(ScheduleForm {
                     source: self.source_input.clone(),
                     destination: self.destination_input.clone(),
@@ -687,6 +917,7 @@ impl App {
                             (true, "60".to_string(), format!("{hour:02}"), format!("{minute:02}"))
                         }
                     };
+                    self.schedule_form_seq += 1;
                     self.schedule_form = Some(ScheduleForm {
                         editing_id: Some(id),
                         name: job.name.clone(),
@@ -703,7 +934,38 @@ impl App {
                 Task::none()
             }
             Message::CloseScheduleForm => {
+                self.schedule_form_seq += 1;
                 self.schedule_form = None;
+                Task::none()
+            }
+            Message::PickScheduleSourceLocal => {
+                let seq = self.schedule_form_seq;
+                Task::perform(pick_folder_async(), move |p| {
+                    Message::ScheduleSourcePicked(seq, p)
+                })
+            }
+            Message::PickScheduleDestLocal => {
+                let seq = self.schedule_form_seq;
+                Task::perform(pick_folder_async(), move |p| {
+                    Message::ScheduleDestPicked(seq, p)
+                })
+            }
+            Message::ScheduleSourcePicked(seq, path) => {
+                if seq == self.schedule_form_seq {
+                    if let (Some(p), Some(form)) = (path, &mut self.schedule_form) {
+                        form.source = p;
+                        form.error = None;
+                    }
+                }
+                Task::none()
+            }
+            Message::ScheduleDestPicked(seq, path) => {
+                if seq == self.schedule_form_seq {
+                    if let (Some(p), Some(form)) = (path, &mut self.schedule_form) {
+                        form.destination = p;
+                        form.error = None;
+                    }
+                }
                 Task::none()
             }
             Message::ScheduleFormName(v) => {
@@ -775,6 +1037,8 @@ impl App {
         let top_bar = self.view_top_bar();
         let body: Element<'_, Message> = if let Some(modal) = &self.confirm_modal {
             transfer_view::view_confirm_modal(modal)
+        } else if let Some(picker) = &self.remote_picker {
+            transfer_view::view_remote_picker_modal(self, picker)
         } else {
             match self.active_tab {
                 Tab::Transfer => transfer_view::view(self),
@@ -797,19 +1061,21 @@ impl App {
     fn view_top_bar(&self) -> Element<'_, Message> {
         let tab_btn = |label: &'static str, tab: Tab| {
             let is_active = self.active_tab == tab;
-            let btn = button(text(label).size(14)).on_press(Message::SelectTab(tab)).padding([6, 12]);
+            let btn = button(text(label).size(14))
+                .on_press(Message::SelectTab(tab))
+                .padding([6, 12]);
             if is_active {
-                btn.style(button::primary)
+                btn.style(theme::button_primary)
             } else {
-                btn.style(button::secondary)
+                btn.style(theme::button_secondary)
             }
         };
 
         let tabs = row![
             tab_btn("Transfer", Tab::Transfer),
-            tab_btn("Browser", Tab::Browser),
-            tab_btn("Monitor & Log", Tab::Monitor),
-            tab_btn("Jadwal", Tab::Scheduler),
+            tab_btn("Browse", Tab::Browser),
+            tab_btn("Activity & Logs", Tab::Monitor),
+            tab_btn("Schedules", Tab::Scheduler),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -822,27 +1088,32 @@ impl App {
                 0.0
             };
             let label = format!(
-                "AKTIF{tag} | PID {} | {}/s | {:.0}% | ETA {}",
+                "ACTIVE{tag} | PID {} | {}/s | {:.0}% | ETA {}",
                 active.pid,
                 format_bytes(active.stats.speed as u64),
                 pct,
                 format_eta(active.stats.eta)
             );
             row![
-                container(text(label).size(13).color(Color::from_rgb(0.88, 0.95, 1.0)))
-                    .padding([6, 10])
-                    .style(|_| container::Style {
-                        background: Some(Background::Color(Color::from_rgb(0.08, 0.28, 0.48))),
-                        border: Border {
-                            radius: 6.0.into(),
-                            width: 1.0,
-                            color: Color::from_rgb(0.22, 0.56, 0.88),
-                        },
-                        ..Default::default()
-                    }),
+                container(
+                    text(label)
+                        .size(12)
+                        .font(iced::Font::MONOSPACE)
+                        .color(Color::from_rgb(0.88, 0.95, 1.0))
+                )
+                .padding([6, 10])
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.08, 0.25, 0.42))),
+                    border: Border {
+                        radius: 6.0.into(),
+                        width: 1.0,
+                        color: theme::ACCENT_PRIMARY,
+                    },
+                    ..Default::default()
+                }),
                 button(text("Stop").size(13))
                     .on_press(Message::StopActiveTransfer)
-                    .style(button::danger)
+                    .style(theme::button_danger)
                     .padding([6, 12]),
             ]
             .spacing(8)
@@ -852,11 +1123,11 @@ impl App {
             let idle_text = self
                 .last_status_banner
                 .as_deref()
-                .unwrap_or("IDLE — Tidak ada transaksi berjalan");
+                .unwrap_or("IDLE — Ready");
             container(text(idle_text).size(13).color(Color::from_rgb(0.75, 0.92, 0.78)))
                 .padding([6, 10])
                 .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgb(0.10, 0.22, 0.14))),
+                    background: Some(Background::Color(Color::from_rgb(0.10, 0.20, 0.14))),
                     border: Border {
                         radius: 6.0.into(),
                         width: 1.0,
@@ -879,7 +1150,7 @@ impl App {
 
     fn start_transfer(&mut self, request: TransferRequest, schedule_id: Option<Uuid>) -> Task<Message> {
         if self.active_transfer.is_some() {
-            let msg = "Sudah ada transaksi rclone aktif. Tunggu selesai atau klik Stop terlebih dahulu.";
+            let msg = "A transfer is already running. Wait for it to finish or click Stop first.";
             self.transfer_error = Some(msg.to_string());
             self.push_log("warn", msg, request.dry_run);
             return Task::none();
@@ -890,6 +1161,7 @@ impl App {
         }
 
         self.transfer_error = None;
+        self.last_run_summary = None;
         let preview = request.preview_string();
         let dry_run = request.dry_run;
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -908,9 +1180,10 @@ impl App {
             stats: RcloneStats::default(),
             schedule_id,
             schedule_revision,
+            recent_highlights: VecDeque::with_capacity(MAX_SUMMARY_HIGHLIGHTS),
             cancel_tx,
         });
-        self.push_log("info", format!("Memulai: {preview}"), dry_run);
+        self.push_log("info", format!("Starting: {preview}"), dry_run);
 
         Task::run(
             iced::stream::channel(256, move |sender| {
@@ -933,7 +1206,7 @@ impl App {
                     active.command_preview = command_preview;
                     active.dry_run = dry_run;
                 }
-                self.push_log("info", format!("Proses rclone berjalan (PID {pid})"), dry_run);
+                self.push_log("info", format!("rclone process running (PID {pid})"), dry_run);
                 Task::none()
             }
             RunnerEvent::Line(parsed) => {
@@ -953,6 +1226,18 @@ impl App {
                             Some(obj) if !obj.is_empty() => format!("{obj}: {msg}"),
                             _ => msg,
                         };
+                        if matches!(level.as_str(), "error" | "warn" | "warning" | "notice")
+                            || full.contains("Copied")
+                            || full.contains("Moved")
+                            || full.contains("Deleted")
+                        {
+                            if let Some(active) = &mut self.active_transfer {
+                                if active.recent_highlights.len() >= MAX_SUMMARY_HIGHLIGHTS {
+                                    active.recent_highlights.pop_front();
+                                }
+                                active.recent_highlights.push_back(full.clone());
+                            }
+                        }
                         self.push_log(&level, full, dry_run);
                     }
                     ParsedLine::Raw(raw) if !raw.is_empty() => {
@@ -967,16 +1252,17 @@ impl App {
                 cancelled,
             } => {
                 let finished = self.active_transfer.take();
+                let success = !cancelled && exit_code == Some(0);
                 let summary = if cancelled {
-                    "Dihentikan oleh pengguna".to_string()
-                } else if exit_code == Some(0) {
+                    "Stopped by user".to_string()
+                } else if success {
                     if dry_run {
-                        "Simulasi (Dry-Run) selesai — Sukses".to_string()
+                        "Dry-Run completed — No files were modified".to_string()
                     } else {
-                        "Transfer selesai — Sukses (Exit 0)".to_string()
+                        "Transfer completed successfully".to_string()
                     }
                 } else {
-                    format!("Gagal (Exit Code {})", exit_code.unwrap_or(-1))
+                    format!("Failed (Exit Code {})", exit_code.unwrap_or(-1))
                 };
                 self.last_status_banner = Some(format!("IDLE — {summary}"));
                 let level = if !cancelled && exit_code != Some(0) {
@@ -985,6 +1271,23 @@ impl App {
                     "info"
                 };
                 self.push_log(level, &summary, dry_run);
+
+                let schedule_name = finished
+                    .as_ref()
+                    .and_then(|f| f.schedule_id)
+                    .and_then(|sid| self.schedules.iter().find(|j| j.id == sid))
+                    .map(|j| j.name.clone());
+                self.last_run_summary = Some(RunSummary {
+                    dry_run,
+                    success,
+                    cancelled,
+                    headline: summary.clone(),
+                    schedule_name,
+                    highlights: finished
+                        .as_ref()
+                        .map(|f| f.recent_highlights.iter().cloned().collect())
+                        .unwrap_or_default(),
+                });
 
                 let mut follow_up = Task::none();
                 if let Some(sched_id) = finished.as_ref().and_then(|f| f.schedule_id) {
@@ -1007,8 +1310,20 @@ impl App {
             RunnerEvent::FailedToStart(err) => {
                 let failed = self.active_transfer.take();
                 self.transfer_error = Some(err.clone());
-                self.last_status_banner = Some(format!("IDLE — Gagal memulai: {err}"));
+                self.last_status_banner = Some(format!("IDLE — Failed to start: {err}"));
                 self.push_log("error", &err, dry_run);
+                self.last_run_summary = Some(RunSummary {
+                    dry_run,
+                    success: false,
+                    cancelled: false,
+                    headline: format!("Failed to start: {err}"),
+                    schedule_name: failed
+                        .as_ref()
+                        .and_then(|f| f.schedule_id)
+                        .and_then(|sid| self.schedules.iter().find(|j| j.id == sid))
+                        .map(|j| j.name.clone()),
+                    highlights: Vec::new(),
+                });
 
                 let mut follow_up = Task::none();
                 if let Some(sched_id) = failed.as_ref().and_then(|f| f.schedule_id) {
@@ -1016,7 +1331,7 @@ impl App {
                     let now = Utc::now();
                     if let Some(job) = self.schedules.iter_mut().find(|j| j.id == sched_id) {
                         job.last_run = Some(now);
-                        job.last_status = Some(format!("Gagal memulai: {err}"));
+                        job.last_status = Some(format!("Failed to start: {err}"));
                         if expected_rev == Some(job.revision) {
                             job.advance_next_run(now);
                         }
@@ -1043,7 +1358,7 @@ impl App {
                     .is_some_and(|target| now.signed_duration_since(target).num_seconds() > DAILY_GRACE_PERIOD_SECS)
             {
                 job.advance_next_run(now);
-                job.last_status = Some("Dilewati (waktu jadwal harian sudah lewat)".to_string());
+                job.last_status = Some("Skipped (daily window expired)".to_string());
                 skipped_names.push(job.name.clone());
             }
         }
@@ -1051,7 +1366,7 @@ impl App {
             for name in skipped_names {
                 self.push_log(
                     "warn",
-                    format!("[Scheduler] '{name}' dilewati karena melewati masa tenggang jadwal harian."),
+                    format!("[Scheduler] '{name}' skipped because the daily grace window expired."),
                     false,
                 );
             }
@@ -1074,7 +1389,7 @@ impl App {
             let name = self.schedules[idx].name.clone();
             self.push_log(
                 "warn",
-                format!("[Scheduler] '{name}' dilewati karena ada transfer aktif."),
+                format!("[Scheduler] '{name}' skipped because another transfer is active."),
                 false,
             );
             return Task::none();
@@ -1093,7 +1408,7 @@ impl App {
             dry_run: false,
         };
         let id = job.id;
-        self.push_log("info", format!("[Scheduler] Menjalankan jadwal '{job_name}'"), false);
+        self.push_log("info", format!("[Scheduler] Running schedule '{job_name}'"), false);
         self.start_transfer(req, Some(id))
     }
 
@@ -1105,36 +1420,36 @@ impl App {
             || form.source.trim().is_empty()
             || form.destination.trim().is_empty()
         {
-            form.error = Some("Nama, Sumber, dan Tujuan wajib diisi.".to_string());
+            form.error = Some("Name, Source, and Destination are required.".to_string());
             self.schedule_form = Some(form);
             return Task::none();
         }
 
         let schedule_kind = if form.is_daily {
             let Ok(h) = form.daily_hour.trim().parse::<u8>() else {
-                form.error = Some("Jam harus angka 0–23.".to_string());
+                form.error = Some("Hour must be a number between 0 and 23.".to_string());
                 self.schedule_form = Some(form);
                 return Task::none();
             };
             let Ok(m) = form.daily_minute.trim().parse::<u8>() else {
-                form.error = Some("Menit harus angka 0–59.".to_string());
+                form.error = Some("Minute must be a number between 0 and 59.".to_string());
                 self.schedule_form = Some(form);
                 return Task::none();
             };
             if h > 23 || m > 59 {
-                form.error = Some("Jam (0–23) atau menit (0–59) tidak valid.".to_string());
+                form.error = Some("Hour (0–23) or minute (0–59) is out of range.".to_string());
                 self.schedule_form = Some(form);
                 return Task::none();
             }
             ScheduleKind::Daily { hour: h, minute: m }
         } else {
             let Ok(mins) = form.interval_minutes.trim().parse::<u64>() else {
-                form.error = Some("Interval menit harus angka positif.".to_string());
+                form.error = Some("Interval minutes must be a positive number.".to_string());
                 self.schedule_form = Some(form);
                 return Task::none();
             };
             if mins == 0 {
-                form.error = Some("Interval minimal 1 menit.".to_string());
+                form.error = Some("Interval must be at least 1 minute.".to_string());
                 self.schedule_form = Some(form);
                 return Task::none();
             }
@@ -1150,7 +1465,7 @@ impl App {
 
         if let Some(load_err) = &self.schedule_load_error {
             form.error = Some(format!(
-                "Tidak dapat menyimpan sebelum masalah file jadwal diperbaiki: {load_err}"
+                "Cannot save until the schedule file error is resolved: {load_err}"
             ));
             self.schedule_form = Some(form);
             return Task::none();
@@ -1197,7 +1512,11 @@ impl App {
             };
             self.schedule_form = Some(form);
             self.confirm_modal = Some(ConfirmModal {
-                bare_remote_warning: is_bare_remote_root(&req.destination),
+                bare_remote_warning: is_destructive_bare_root(
+                    req.mode,
+                    &req.source,
+                    &req.destination,
+                ),
                 action: ConfirmAction::SaveSchedule { job, is_edit },
                 request: req,
             });
@@ -1225,6 +1544,93 @@ impl App {
         Task::perform(save_schedules(seq, jobs), move |res| {
             Message::SchedulesSaved(seq, res)
         })
+    }
+
+    fn open_remote_picker(&mut self, target: RemotePickerTarget) -> Task<Message> {
+        let existing_value = match target {
+            RemotePickerTarget::TransferSource => self.source_input.trim(),
+            RemotePickerTarget::TransferDest => self.destination_input.trim(),
+            RemotePickerTarget::ScheduleSource(_) => self
+                .schedule_form
+                .as_ref()
+                .map_or("", |f| f.source.trim()),
+            RemotePickerTarget::ScheduleDest(_) => self
+                .schedule_form
+                .as_ref()
+                .map_or("", |f| f.destination.trim()),
+        };
+
+        let (selected_remote, current_path) = if browser::is_remote_path(existing_value) {
+            let remote = existing_value
+                .split_once(':')
+                .map(|(r, _)| r.to_string());
+            (remote, existing_value.to_string())
+        } else if let Some(first) = self.remotes.first().cloned() {
+            let path = format!("{first}:");
+            (Some(first), path)
+        } else {
+            (None, String::new())
+        };
+
+        self.remote_picker = Some(RemotePickerModal {
+            target,
+            selected_remote: selected_remote.clone(),
+            current_path: current_path.clone(),
+            new_subfolder_name: String::new(),
+            loading: false,
+            error: None,
+        });
+
+        if selected_remote.is_none() {
+            if !self.remotes_loading {
+                self.remotes_loading = true;
+                self.remotes_request_id += 1;
+                let req_id = self.remotes_request_id;
+                return Task::perform(
+                    async { browser::list_remotes().await.map_err(|e| e.to_string()) },
+                    move |res| Message::RemotesLoaded(req_id, res),
+                );
+            }
+            return Task::none();
+        }
+
+        self.load_remote_picker_path(selected_remote, current_path, false)
+    }
+
+    fn load_remote_picker_path(
+        &mut self,
+        selected_remote: Option<String>,
+        path: String,
+        force_refresh: bool,
+    ) -> Task<Message> {
+        self.remote_picker_request_id += 1;
+        let request_id = self.remote_picker_request_id;
+        if force_refresh {
+            self.browser_cache.remove(&path);
+        }
+        let is_cached = self.browser_cache.contains_key(&path);
+        if let Some(picker) = &mut self.remote_picker {
+            picker.selected_remote = selected_remote;
+            picker.current_path = path.clone();
+            picker.error = None;
+            picker.loading = !is_cached;
+        }
+        if is_cached {
+            return Task::none();
+        }
+        Task::perform(
+            async move {
+                let res = browser::list_path(path.clone())
+                    .await
+                    .map_err(|e| e.to_string());
+                (path, res)
+            },
+            move |(path, result)| Message::RemotePickerLoaded {
+                request_id,
+                path,
+                result,
+            },
+        )
     }
 
     fn fetch_browser_task(&self, path: String, request_id: u64) -> Task<Message> {
@@ -1273,7 +1679,7 @@ fn default_window_settings() -> window::Settings {
 
 async fn pick_folder_async() -> Option<String> {
     rfd::AsyncFileDialog::new()
-        .set_title("Pilih Folder")
+        .set_title("Select Local Folder")
         .pick_folder()
         .await
         .map(|handle| handle.path().to_string_lossy().into_owned())
@@ -1308,11 +1714,11 @@ pub fn format_eta(eta: Option<f64>) -> String {
             let m = (total % 3600) / 60;
             let s = total % 60;
             if h > 0 {
-                format!("{h}j {m}m")
+                format!("{h}h {m}m")
             } else if m > 0 {
-                format!("{m}m {s}d")
+                format!("{m}m {s}s")
             } else {
-                format!("{s}d")
+                format!("{s}s")
             }
         }
         _ => "-".to_string(),

@@ -25,18 +25,42 @@ impl TransferMode {
         }
     }
 
-    /// Returns a clear Indonesian label for UI display.
+    /// Returns a clear English label for UI display.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Copy => "Copy (Salin Aman)",
-            Self::Move => "Move (Pindah + Hapus Sumber)",
-            Self::Sync => "Sync (Samakan + Hapus Ekstra di Tujuan)",
+            Self::Copy => "Copy (Keep Both)",
+            Self::Move => "Move (Delete Source)",
+            Self::Sync => "Sync (Mirror Source)",
         }
     }
 
     /// Returns true if the mode can delete files (requires explicit confirmation).
     pub fn is_destructive(self) -> bool {
         matches!(self, Self::Move | Self::Sync)
+    }
+}
+
+/// Returns a plain-English explanation of what the selected transfer mode does.
+pub fn mode_plain_english_hint(mode: TransferMode) -> &'static str {
+    match mode {
+        TransferMode::Copy => {
+            "Copies files from Source to Destination. Existing files are kept safe and nothing is deleted."
+        }
+        TransferMode::Move => {
+            "Transfers files to Destination, then deletes the original files from Source after verification."
+        }
+        TransferMode::Sync => {
+            "Makes Destination match Source exactly. Extra files in Destination that are not in Source will be deleted."
+        }
+    }
+}
+
+/// Returns true when a destructive transfer targets a bare remote root (`goog:` or `goog:/`).
+pub fn is_destructive_bare_root(mode: TransferMode, source: &str, destination: &str) -> bool {
+    match mode {
+        TransferMode::Copy => false,
+        TransferMode::Move => is_bare_remote_root(source),
+        TransferMode::Sync => is_bare_remote_root(destination),
     }
 }
 
@@ -52,13 +76,13 @@ pub struct TransferRequest {
 /// Errors produced when locating rclone or validating a transfer request.
 #[derive(Debug, Error)]
 pub enum CommandBuildError {
-    #[error("Binary 'rclone' tidak ditemukan di $PATH sistem.")]
+    #[error("'rclone' binary was not found in system $PATH.")]
     RcloneNotFound,
-    #[error("Sumber (Source) tidak boleh kosong.")]
+    #[error("Source cannot be empty.")]
     EmptySource,
-    #[error("Tujuan (Destination) tidak boleh kosong.")]
+    #[error("Destination cannot be empty.")]
     EmptyDestination,
-    #[error("Sumber dan Tujuan tidak boleh sama persis.")]
+    #[error("Source and Destination cannot be identical.")]
     SameSourceAndDestination,
 }
 
@@ -189,6 +213,10 @@ mod tests {
         assert!(is_bare_remote_root("goog:/"));
         assert!(!is_bare_remote_root("goog:Backup"));
         assert!(!is_bare_remote_root("/home/user/folder"));
+        assert!(is_destructive_bare_root(TransferMode::Sync, "/local", "goog:"));
+        assert!(!is_destructive_bare_root(TransferMode::Sync, "goog:", "/local"));
+        assert!(is_destructive_bare_root(TransferMode::Move, "goog:", "/local"));
+        assert!(!is_destructive_bare_root(TransferMode::Copy, "goog:", "goog:"));
     }
 
     #[test]
