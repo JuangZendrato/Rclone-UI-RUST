@@ -109,26 +109,12 @@ pub async fn run_transfer(
 
     if let Some(stderr) = child.stderr.take() {
         let tx = line_tx.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if tx.send(parse_rclone_line(&line)).await.is_err() {
-                    break;
-                }
-            }
-        });
+        tokio::spawn(drain_stream_lines(stderr, tx));
     }
 
     if let Some(stdout) = child.stdout.take() {
         let tx = line_tx.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if tx.send(parse_rclone_line(&line)).await.is_err() {
-                    break;
-                }
-            }
-        });
+        tokio::spawn(drain_stream_lines(stdout, tx));
     }
     drop(line_tx);
 
@@ -176,4 +162,25 @@ pub async fn run_transfer(
             cancelled,
         })
         .await;
+}
+
+async fn drain_stream_lines<R>(reader: R, tx: tokio::sync::mpsc::Sender<ParsedLine>)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut buf_reader = BufReader::new(reader);
+    let mut raw = Vec::new();
+    while let Ok(n) = buf_reader.read_until(b'\n', &mut raw).await {
+        if n == 0 {
+            break;
+        }
+        while matches!(raw.last(), Some(b'\n' | b'\r')) {
+            raw.pop();
+        }
+        let line = String::from_utf8_lossy(&raw);
+        if tx.send(parse_rclone_line(&line)).await.is_err() {
+            break;
+        }
+        raw.clear();
+    }
 }

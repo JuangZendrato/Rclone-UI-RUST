@@ -16,7 +16,7 @@ description: Panduan arsitektur & coding 100% Pure Rust untuk Rclone UI RUST di 
 
 ## 2. 100% Pure Rust GUI Stack (`iced` 0.13+ & KDE Plasma Wayland)
 - **Dilarang**: Tauri, WebView, GTK3/GTK4, Qt, atau C/C++ UI bindings.
-- **GUI Framework**: `iced = { version = "0.13", features = ["tokio", "wayland", "advanced"] }` dengan pola **`iced::daemon`** (bukan `application` biasa) agar aplikasi tetap hidup di system tray saat jendela ditutup (`window::close(id)` → nol beban GPU, buka kembali dengan `window::open(...)`).
+- **GUI Framework**: `iced = { version = "0.13", features = ["tokio", "advanced"] }` dengan pola **`iced::daemon`** (bukan `application` biasa) agar aplikasi tetap hidup di system tray saat jendela ditutup (`window::close(id)` → nol beban GPU, buka kembali dengan `window::open(...)`).
 - **Larangan Blocking UI**: Jangan pernah memanggil `std::process::Command`, `std::fs` berat, atau blocking dialog di dalam `update()` / `view()`. Gunakan `iced::Task::perform`, `iced::Task::run` (via `iced::stream::channel`), dan `iced::Subscription`.
 - **Native KDE Dialog**: Gunakan `rfd` dengan `default-features = false, features = ["xdg-portal", "tokio"]` dan `rfd::AsyncFileDialog` agar memanggil KDE KDialog/Portal tanpa GTK.
 - **System Tray**: Gunakan `tray-icon` dengan `default-features = false, features = ["ksni"]` (StatusNotifierItem D-Bus native KDE Plasma).

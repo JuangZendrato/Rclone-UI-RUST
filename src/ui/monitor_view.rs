@@ -20,7 +20,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             text(format!("Command{dry_tag}: {}", active.command_preview)).size(12),
             progress_bar(0.0..=1.0, pct),
             text(format!(
-                "PID {} | {} / {} ({:.1}%) | Kecepatan: {}/s | ETA: {} | File: {}/{} | Error: {}",
+                "PID {}{dry_tag} | {} / {} ({:.1}%) | Kecepatan: {}/s | ETA: {} | File: {}/{} | Error: {}",
                 active.pid,
                 format_bytes(s.bytes),
                 format_bytes(s.total_bytes),

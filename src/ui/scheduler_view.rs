@@ -1,6 +1,6 @@
 //! Tab 4: In-App Scheduler view with Create / Edit / Delete / Toggle / Run Now.
 
-use crate::rclone::command::TransferMode;
+use crate::rclone::command::{TransferMode, TransferRequest};
 use crate::ui::app::{App, Message, ScheduleForm};
 use chrono::Local;
 use iced::widget::{button, column, container, row, scrollable, text, text_input};
@@ -154,6 +154,13 @@ fn view_form(form: &ScheduleForm) -> Element<'_, Message> {
         .into()
     };
 
+    let preview_req = TransferRequest {
+        source: form.source.clone(),
+        destination: form.destination.clone(),
+        mode: form.mode,
+        dry_run: false,
+    };
+
     let mut col = column![
         text(title).size(16),
         text_input("Nama jadwal (mis. Backup Dokumen)", &form.name)
@@ -183,6 +190,24 @@ fn view_form(form: &ScheduleForm) -> Element<'_, Message> {
         .spacing(8)
         .align_y(Alignment::Center),
         cadence_row,
+        container(
+            column![
+                text("Preview Perintah Rclone:").size(11).color(Color::from_rgb(0.65, 0.72, 0.80)),
+                text(preview_req.preview_string()).size(12),
+            ]
+            .spacing(2),
+        )
+        .padding(8)
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.10, 0.12, 0.16))),
+            border: Border {
+                radius: 4.0.into(),
+                width: 1.0,
+                color: Color::from_rgb(0.22, 0.26, 0.33),
+            },
+            ..Default::default()
+        }),
     ]
     .spacing(8);
 

@@ -1,7 +1,7 @@
 //! Scheduled job models, atomic JSON persistence, and next-run calculation.
 
 use crate::rclone::command::TransferMode;
-use chrono::{DateTime, Duration, Local, NaiveTime, TimeDelta, TimeZone, Utc};
+use chrono::{DateTime, Local, NaiveTime, TimeDelta, TimeZone, Utc};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -94,6 +94,13 @@ impl ScheduledJob {
         }
     }
 
+    /// Advances `next_run` after validating the job's cadence.
+    pub fn try_advance_next_run(&mut self, now: DateTime<Utc>) -> Result<(), String> {
+        let next = try_compute_next_run(self.schedule, now)?;
+        self.next_run = Some(next);
+        Ok(())
+    }
+
     /// Advances `next_run` after execution or after skipping a missed daily window.
     pub fn advance_next_run(&mut self, now: DateTime<Utc>) {
         if let Ok(next) = try_compute_next_run(self.schedule, now) {
@@ -125,26 +132,25 @@ pub fn try_compute_next_run(kind: ScheduleKind, now: DateTime<Utc>) -> Result<Da
                 .ok_or_else(|| "Waktu jadwal berikutnya melampaui batas tanggal.".to_string())
         }
         ScheduleKind::Daily { hour, minute } => {
-            let local_now = now.with_timezone(&Local);
-            let h = u32::from(hour.min(23));
-            let m = u32::from(minute.min(59));
-            let target_time = NaiveTime::from_hms_opt(h, m, 0).unwrap_or(NaiveTime::MIN);
-            let today_naive = local_now.date_naive().and_time(target_time);
-            let today_local = Local
-                .from_local_datetime(&today_naive)
-                .earliest()
-                .unwrap_or(local_now);
-
-            if today_local > local_now {
-                Ok(today_local.with_timezone(&Utc))
-            } else {
-                let tomorrow_naive = (local_now.date_naive() + Duration::days(1)).and_time(target_time);
-                Ok(Local
-                    .from_local_datetime(&tomorrow_naive)
-                    .earliest()
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|| now + Duration::hours(24)))
+            if hour > 23 || minute > 59 {
+                return Err("Jam (0–23) atau menit (0–59) tidak valid.".to_string());
             }
+            let local_now = now.with_timezone(&Local);
+            let target_time = NaiveTime::from_hms_opt(u32::from(hour), u32::from(minute), 0)
+                .ok_or_else(|| "Jam atau menit jadwal harian tidak valid.".to_string())?;
+
+            for day_offset in 0..=7 {
+                let Some(date) = local_now.date_naive().checked_add_days(chrono::Days::new(day_offset)) else {
+                    break;
+                };
+                let naive = date.and_time(target_time);
+                if let Some(local_dt) = Local.from_local_datetime(&naive).earliest() {
+                    if local_dt > local_now {
+                        return Ok(local_dt.with_timezone(&Utc));
+                    }
+                }
+            }
+            Err("Tidak dapat menentukan waktu jadwal harian berikutnya.".to_string())
         }
     }
 }

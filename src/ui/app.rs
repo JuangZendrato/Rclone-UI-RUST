@@ -69,12 +69,25 @@ pub enum BrowserLoadState {
     Error(String),
 }
 
+/// Action to execute when the user confirms a destructive `Sync`/`Move` modal.
+#[derive(Debug, Clone)]
+pub enum ConfirmAction {
+    StartTransfer {
+        request: TransferRequest,
+        schedule_id: Option<Uuid>,
+    },
+    SaveSchedule {
+        job: ScheduledJob,
+        is_edit: bool,
+    },
+}
+
 /// Confirmation modal state for destructive modes (`Sync` / `Move`).
 #[derive(Debug, Clone)]
 pub struct ConfirmModal {
     pub request: TransferRequest,
     pub bare_remote_warning: bool,
-    pub schedule_id: Option<Uuid>,
+    pub action: ConfirmAction,
 }
 
 /// Form state for creating or editing a scheduled job.
@@ -132,8 +145,10 @@ pub struct App {
     // Browser tab state
     pub remotes: Vec<String>,
     pub remotes_loading: bool,
+    pub remotes_request_id: u64,
     pub browser_path: String,
     pub browser_loaded_path: String,
+    pub browser_target_path: String,
     pub browser_state: BrowserLoadState,
     pub browser_cache: HashMap<String, Vec<LsEntry>>,
     pub browser_request_id: u64,
@@ -144,6 +159,7 @@ pub struct App {
     pub scheduler_status: Option<String>,
     pub schedule_load_error: Option<String>,
     pub schedule_save_seq: u64,
+    pub schedule_saved_seq: u64,
 
     // Graceful shutdown state
     pub pending_exit: bool,
@@ -175,7 +191,7 @@ pub enum Message {
 
     // Browser tab
     RefreshRemotes,
-    RemotesLoaded(Result<Vec<String>, String>),
+    RemotesLoaded(u64, Result<Vec<String>, String>),
     BrowserPathChanged(String),
     NavigateTo(String),
     NavigateUp,
@@ -210,7 +226,7 @@ pub enum Message {
     ScheduleFormHour(String),
     ScheduleFormMinute(String),
     SaveScheduleForm,
-    SchedulesSaved(Result<(), String>),
+    SchedulesSaved(u64, Result<(), String>),
 }
 
 impl App {
@@ -254,8 +270,10 @@ impl App {
             last_status_banner: None,
             remotes: Vec::new(),
             remotes_loading: true,
+            remotes_request_id: 1,
             browser_path: home_dir.clone(),
             browser_loaded_path: home_dir.clone(),
+            browser_target_path: home_dir.clone(),
             browser_state: BrowserLoadState::Idle,
             browser_cache: HashMap::new(),
             browser_request_id: 1,
@@ -264,13 +282,16 @@ impl App {
             scheduler_status,
             schedule_load_error,
             schedule_save_seq: 0,
+            schedule_saved_seq: 0,
             pending_exit: false,
         };
 
         let (id, open_task) = window::open(default_window_settings());
+        let mut app = app;
+        app.main_window = Some(id);
         let load_remotes_task = Task::perform(
             async { browser::list_remotes().await.map_err(|e| e.to_string()) },
-            Message::RemotesLoaded,
+            |res| Message::RemotesLoaded(1, res),
         );
         let load_home_task = app.fetch_browser_task(home_dir, 1);
 
@@ -321,41 +342,54 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::WindowOpened(id) => {
-                self.main_window = Some(id);
+                if self.main_window.is_none() {
+                    self.main_window = Some(id);
+                }
                 Task::none()
             }
             Message::CloseRequested(id) => {
+                if self.main_window != Some(id) {
+                    return Task::none();
+                }
                 let has_enabled_schedules = self.schedules.iter().any(|s| s.enabled);
                 let has_active = self.active_transfer.is_some();
+                let has_pending_save = self.schedule_saved_seq < self.schedule_save_seq;
                 if self._tray.is_some() && (has_enabled_schedules || has_active) {
                     self.main_window = None;
                     window::close(id)
-                } else if has_active {
+                } else if has_active || has_pending_save {
                     self.pending_exit = true;
-                    self.cancel_active_if_any();
-                    self.last_status_banner =
-                        Some("MENGHENTIKAN — Menunggu rclone berhenti sebelum keluar...".to_string());
+                    if has_active {
+                        self.cancel_active_if_any();
+                        self.last_status_banner = Some(
+                            "MENGHENTIKAN — Menunggu rclone berhenti sebelum keluar...".to_string(),
+                        );
+                    }
                     Task::none()
                 } else {
                     iced::exit()
                 }
             }
             Message::TrayEvent(TrayAction::ShowWindow) => {
-                if self.main_window.is_none() {
-                    let (id, open_task) = window::open(default_window_settings());
-                    open_task.map(move |_| Message::WindowOpened(id))
-                } else if let Some(id) = self.main_window {
+                if let Some(id) = self.main_window {
                     window::gain_focus(id)
                 } else {
-                    Task::none()
+                    let (id, open_task) = window::open(default_window_settings());
+                    self.main_window = Some(id);
+                    open_task.map(move |_| Message::WindowOpened(id))
                 }
             }
             Message::TrayEvent(TrayAction::Quit) => {
-                if self.active_transfer.is_some() {
+                let has_active = self.active_transfer.is_some();
+                let has_pending_save = self.schedule_saved_seq < self.schedule_save_seq;
+                if has_active || has_pending_save {
                     self.pending_exit = true;
-                    self.cancel_active_if_any();
-                    self.last_status_banner =
-                        Some("MENGHENTIKAN — Menunggu rclone berhenti sebelum keluar...".to_string());
+                    if has_active {
+                        self.cancel_active_if_any();
+                        self.last_status_banner = Some(
+                            "MENGHENTIKAN — Menunggu rclone berhenti sebelum keluar...".to_string(),
+                        );
+                    }
                     Task::none()
                 } else {
                     iced::exit()
@@ -422,8 +456,11 @@ impl App {
                 if req.mode.is_destructive() {
                     self.confirm_modal = Some(ConfirmModal {
                         bare_remote_warning: is_bare_remote_root(&req.destination),
+                        action: ConfirmAction::StartTransfer {
+                            request: req.clone(),
+                            schedule_id: None,
+                        },
                         request: req,
-                        schedule_id: None,
                     });
                     Task::none()
                 } else {
@@ -432,7 +469,26 @@ impl App {
             }
             Message::ConfirmModalProceed => {
                 if let Some(modal) = self.confirm_modal.take() {
-                    self.start_transfer(modal.request, modal.schedule_id)
+                    match modal.action {
+                        ConfirmAction::StartTransfer {
+                            request,
+                            schedule_id,
+                        } => self.start_transfer(request, schedule_id),
+                        ConfirmAction::SaveSchedule { job, is_edit } => {
+                            if is_edit {
+                                if let Some(existing) =
+                                    self.schedules.iter_mut().find(|j| j.id == job.id)
+                                {
+                                    *existing = job;
+                                }
+                            } else {
+                                self.schedules.push(job);
+                            }
+                            self.schedule_form = None;
+                            self.scheduler_status = None;
+                            self.save_schedules_task()
+                        }
+                    }
                 } else {
                     Task::none()
                 }
@@ -442,8 +498,13 @@ impl App {
                 Task::none()
             }
             Message::StopActiveTransfer => {
+                let dry_run = self.active_transfer.as_ref().is_some_and(|a| a.dry_run);
                 self.cancel_active_if_any();
-                self.push_log("warn", "Mengirim sinyal hentikan (SIGTERM) ke rclone...", false);
+                self.push_log(
+                    "warn",
+                    "Mengirim sinyal hentikan (SIGTERM) ke rclone...",
+                    dry_run,
+                );
                 Task::none()
             }
             Message::RunnerEvent(event) => self.handle_runner_event(event),
@@ -451,12 +512,17 @@ impl App {
             // Browser tab
             Message::RefreshRemotes => {
                 self.remotes_loading = true;
+                self.remotes_request_id += 1;
+                let req_id = self.remotes_request_id;
                 Task::perform(
                     async { browser::list_remotes().await.map_err(|e| e.to_string()) },
-                    Message::RemotesLoaded,
+                    move |res| Message::RemotesLoaded(req_id, res),
                 )
             }
-            Message::RemotesLoaded(res) => {
+            Message::RemotesLoaded(req_id, res) => {
+                if req_id != self.remotes_request_id {
+                    return Task::none();
+                }
                 self.remotes_loading = false;
                 match res {
                     Ok(list) => self.remotes = list,
@@ -470,6 +536,7 @@ impl App {
             }
             Message::NavigateTo(path) => {
                 self.browser_path = path.clone();
+                self.browser_target_path = path.clone();
                 self.browser_request_id += 1;
                 if let Some(cached) = self.browser_cache.get(&path) {
                     self.browser_loaded_path = path;
@@ -486,7 +553,12 @@ impl App {
                 Task::none()
             }
             Message::RefreshBrowser => {
-                let target = self.browser_loaded_path.clone();
+                let target = if matches!(self.browser_state, BrowserLoadState::Error(_)) {
+                    self.browser_target_path.clone()
+                } else {
+                    self.browser_loaded_path.clone()
+                };
+                self.browser_target_path = target.clone();
                 self.browser_cache.remove(&target);
                 self.browser_request_id += 1;
                 self.browser_state = BrowserLoadState::Loading;
@@ -503,7 +575,9 @@ impl App {
                 match result {
                     Ok(entries) => {
                         self.browser_loaded_path = path.clone();
-                        self.browser_path = path.clone();
+                        if self.browser_path == self.browser_target_path {
+                            self.browser_path = path.clone();
+                        }
                         self.browser_cache.insert(path, entries.clone());
                         self.browser_state = BrowserLoadState::Loaded(entries);
                     }
@@ -551,9 +625,14 @@ impl App {
             Message::ToggleSchedule(id) => {
                 let now = Utc::now();
                 if let Some(job) = self.schedules.iter_mut().find(|j| j.id == id) {
-                    job.enabled = !job.enabled;
                     if job.enabled {
-                        job.advance_next_run(now);
+                        job.enabled = false;
+                    } else if let Err(err) = job.try_advance_next_run(now) {
+                        self.scheduler_status = Some(err);
+                        return Task::none();
+                    } else {
+                        job.enabled = true;
+                        self.scheduler_status = None;
                     }
                 }
                 self.save_schedules_task()
@@ -573,10 +652,12 @@ impl App {
                     if req.mode.is_destructive() {
                         self.confirm_modal = Some(ConfirmModal {
                             bare_remote_warning: is_bare_remote_root(&req.destination),
+                            action: ConfirmAction::StartTransfer {
+                                request: req.clone(),
+                                schedule_id: Some(id),
+                            },
                             request: req,
-                            schedule_id: Some(id),
                         });
-                        self.active_tab = Tab::Transfer;
                         return Task::none();
                     }
                     return self.start_transfer(req, Some(id));
@@ -674,9 +755,16 @@ impl App {
                 Task::none()
             }
             Message::SaveScheduleForm => self.apply_schedule_form(),
-            Message::SchedulesSaved(res) => {
+            Message::SchedulesSaved(seq, res) => {
+                self.schedule_saved_seq = self.schedule_saved_seq.max(seq);
                 if let Err(err) = res {
                     self.scheduler_status = Some(err);
+                }
+                if self.pending_exit
+                    && self.active_transfer.is_none()
+                    && self.schedule_saved_seq >= self.schedule_save_seq
+                {
+                    return iced::exit();
                 }
                 Task::none()
             }
@@ -911,7 +999,7 @@ impl App {
                     }
                     follow_up = self.save_schedules_task();
                 }
-                if self.pending_exit {
+                if self.pending_exit && self.schedule_saved_seq >= self.schedule_save_seq {
                     return Task::batch([follow_up, iced::exit()]);
                 }
                 follow_up
@@ -935,7 +1023,7 @@ impl App {
                     }
                     follow_up = self.save_schedules_task();
                 }
-                if self.pending_exit {
+                if self.pending_exit && self.schedule_saved_seq >= self.schedule_save_seq {
                     return Task::batch([follow_up, iced::exit()]);
                 }
                 follow_up
@@ -1068,16 +1156,19 @@ impl App {
             return Task::none();
         }
 
-        if let Some(edit_id) = form.editing_id {
-            if let Some(existing) = self.schedules.iter_mut().find(|j| j.id == edit_id) {
-                existing.name = form.name.trim().to_string();
-                existing.source = form.source.clone();
-                existing.destination = form.destination.clone();
-                existing.mode = form.mode;
-                existing.schedule = schedule_kind;
-                existing.bump_revision();
-                existing.advance_next_run(now);
-            }
+        let candidate_job = if let Some(edit_id) = form.editing_id {
+            let Some(mut updated) = self.schedules.iter().find(|j| j.id == edit_id).cloned() else {
+                self.scheduler_status = None;
+                return Task::none();
+            };
+            updated.name = form.name.trim().to_string();
+            updated.source = form.source.clone();
+            updated.destination = form.destination.clone();
+            updated.mode = form.mode;
+            updated.schedule = schedule_kind;
+            updated.bump_revision();
+            updated.advance_next_run(now);
+            (updated, true)
         } else {
             match ScheduledJob::try_new(
                 form.name.trim().to_string(),
@@ -1087,13 +1178,38 @@ impl App {
                 schedule_kind,
                 now,
             ) {
-                Ok(job) => self.schedules.push(job),
+                Ok(job) => (job, false),
                 Err(err) => {
                     form.error = Some(err);
                     self.schedule_form = Some(form);
                     return Task::none();
                 }
             }
+        };
+
+        let (job, is_edit) = candidate_job;
+        if job.mode.is_destructive() {
+            let req = TransferRequest {
+                source: job.source.clone(),
+                destination: job.destination.clone(),
+                mode: job.mode,
+                dry_run: false,
+            };
+            self.schedule_form = Some(form);
+            self.confirm_modal = Some(ConfirmModal {
+                bare_remote_warning: is_bare_remote_root(&req.destination),
+                action: ConfirmAction::SaveSchedule { job, is_edit },
+                request: req,
+            });
+            return Task::none();
+        }
+
+        if is_edit {
+            if let Some(existing) = self.schedules.iter_mut().find(|j| j.id == job.id) {
+                *existing = job;
+            }
+        } else {
+            self.schedules.push(job);
         }
         self.scheduler_status = None;
         self.save_schedules_task()
@@ -1106,7 +1222,9 @@ impl App {
         self.schedule_save_seq += 1;
         let seq = self.schedule_save_seq;
         let jobs = self.schedules.clone();
-        Task::perform(save_schedules(seq, jobs), Message::SchedulesSaved)
+        Task::perform(save_schedules(seq, jobs), move |res| {
+            Message::SchedulesSaved(seq, res)
+        })
     }
 
     fn fetch_browser_task(&self, path: String, request_id: u64) -> Task<Message> {

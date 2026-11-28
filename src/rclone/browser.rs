@@ -53,19 +53,19 @@ pub fn is_remote_path(path: &str) -> bool {
     }
 }
 
-/// Joins a parent path and a child directory name cleanly for both remote and local paths.
+/// Joins a parent path and a child directory name cleanly for both remote and local paths,
+/// preserving leading/trailing whitespace in directory names.
 pub fn join_path(base: &str, child: &str) -> String {
-    let trimmed_base = base.trim();
-    let trimmed_child = child.trim().trim_matches('/');
-    if is_remote_path(trimmed_base) {
-        if trimmed_base.ends_with(':') || trimmed_base.ends_with('/') {
-            format!("{trimmed_base}{trimmed_child}")
+    let clean_child = child.trim_matches('/');
+    if is_remote_path(base) {
+        if base.ends_with(':') || base.ends_with('/') {
+            format!("{base}{clean_child}")
         } else {
-            format!("{trimmed_base}/{trimmed_child}")
+            format!("{base}/{clean_child}")
         }
     } else {
-        Path::new(trimmed_base)
-            .join(trimmed_child)
+        Path::new(base)
+            .join(clean_child)
             .to_string_lossy()
             .into_owned()
     }
@@ -73,23 +73,49 @@ pub fn join_path(base: &str, child: &str) -> String {
 
 /// Computes the parent path when navigating up one level.
 pub fn parent_path(path: &str) -> Option<String> {
-    let trimmed = path.trim();
-    if is_remote_path(trimmed) {
-        let (remote, rest) = trimmed.split_once(':')?;
+    if is_remote_path(path) {
+        let (remote, rest) = path.split_once(':')?;
         let clean_rest = rest.trim_end_matches('/');
         if clean_rest.is_empty() {
             return None;
         }
         if let Some((parent, _)) = clean_rest.rsplit_once('/') {
-            Some(format!("{remote}:{parent}"))
+            if parent.is_empty() {
+                Some(format!("{remote}:/"))
+            } else {
+                Some(format!("{remote}:{parent}"))
+            }
         } else {
             Some(format!("{remote}:"))
         }
     } else {
-        Path::new(trimmed)
+        Path::new(path)
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
     }
+}
+
+fn configure_parent_death_signal(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        let parent_pid = unsafe { libc::getpid() };
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "Parent UI process exited before exec",
+                    ));
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
 }
 
 /// Lists configured rclone remotes (`rclone listremotes`).
@@ -101,6 +127,7 @@ pub async fn list_remotes() -> Result<Vec<String>, BrowserError> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    configure_parent_death_signal(&mut cmd);
 
     let output = tokio::time::timeout(BROWSER_TIMEOUT, cmd.output())
         .await
@@ -133,11 +160,12 @@ pub async fn list_path(path: String) -> Result<Vec<LsEntry>, BrowserError> {
 async fn list_remote_path(path: &str) -> Result<Vec<LsEntry>, BrowserError> {
     let bin = find_rclone_binary().map_err(|e| BrowserError::RcloneMissing(e.to_string()))?;
     let mut cmd = Command::new(bin);
-    cmd.args(["lsjson", "--no-mimetype", path])
+    cmd.args(["lsjson", "--no-mimetype", "--", path])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    configure_parent_death_signal(&mut cmd);
 
     let output = tokio::time::timeout(BROWSER_TIMEOUT, cmd.output())
         .await
@@ -193,12 +221,16 @@ mod tests {
         assert_eq!(join_path("goog:", "Backup"), "goog:Backup");
         assert_eq!(join_path("goog:Backup", "2026"), "goog:Backup/2026");
         assert_eq!(join_path("/home/user", "Docs"), "/home/user/Docs");
+        assert_eq!(join_path("/tmp", "Backup "), "/tmp/Backup ");
+        assert_eq!(join_path("goog:Dir ", "Sub "), "goog:Dir /Sub ");
     }
 
     #[test]
     fn navigates_parent_paths() {
         assert_eq!(parent_path("goog:Backup/2026").as_deref(), Some("goog:Backup"));
         assert_eq!(parent_path("goog:Backup").as_deref(), Some("goog:"));
+        assert_eq!(parent_path("sftp:/etc").as_deref(), Some("sftp:/"));
+        assert_eq!(parent_path("sftp:/"), None);
         assert_eq!(parent_path("goog:"), None);
     }
 

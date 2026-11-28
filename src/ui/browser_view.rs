@@ -66,17 +66,18 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .spacing(8)
     .align_y(Alignment::Center);
 
-    let quick_assign = row![
-        button(text("Jadikan Sumber").size(12))
-            .on_press(Message::UseAsSource(app.browser_loaded_path.clone()))
-            .style(button::primary)
-            .padding([5, 10]),
-        button(text("Jadikan Tujuan").size(12))
-            .on_press(Message::UseAsDestination(app.browser_loaded_path.clone()))
-            .style(button::secondary)
-            .padding([5, 10]),
-    ]
-    .spacing(8);
+    let is_loading = matches!(app.browser_state, BrowserLoadState::Loading);
+    let mut source_btn = button(text("Jadikan Sumber").size(12))
+        .style(button::primary)
+        .padding([5, 10]);
+    let mut dest_btn = button(text("Jadikan Tujuan").size(12))
+        .style(button::secondary)
+        .padding([5, 10]);
+    if !is_loading {
+        source_btn = source_btn.on_press(Message::UseAsSource(app.browser_loaded_path.clone()));
+        dest_btn = dest_btn.on_press(Message::UseAsDestination(app.browser_loaded_path.clone()));
+    }
+    let quick_assign = row![source_btn, dest_btn].spacing(8);
 
     let list_area: Element<'_, Message> = match &app.browser_state {
         BrowserLoadState::Idle => text("Pilih remote atau folder lokal.").size(13).into(),

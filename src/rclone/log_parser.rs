@@ -9,7 +9,7 @@ pub struct ActiveFileTransfer {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
-    pub size: u64,
+    pub size: i64,
     #[serde(default)]
     pub bytes: u64,
     #[serde(default)]
@@ -155,5 +155,18 @@ mod tests {
             parse_rclone_line(sample),
             ParsedLine::Raw(sample.to_string())
         );
+    }
+
+    #[test]
+    fn accepts_unknown_negative_size_sentinel_in_stats() {
+        let sample = r#"{"level":"info","msg":"Transferred: 512 B / -, 0%, 100 B/s, ETA -","stats":{"bytes":512,"speed":100.0,"totalBytes":0,"transfers":0,"totalTransfers":1,"transferring":[{"bytes":512,"name":"stream.bin","percentage":0,"size":-1,"speed":100.0}]},"time":"2026-11-28T10:00:01+07:00"}"#;
+        match parse_rclone_line(sample) {
+            ParsedLine::Stats(s) => {
+                assert_eq!(s.transferring.len(), 1);
+                assert_eq!(s.transferring[0].size, -1);
+                assert_eq!(s.transferring[0].name, "stream.bin");
+            }
+            other => panic!("expected Stats, got {other:?}"),
+        }
     }
 }

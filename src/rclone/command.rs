@@ -86,8 +86,6 @@ impl TransferRequest {
     pub fn build_args(&self) -> Vec<String> {
         let mut args = vec![
             self.mode.as_str().to_string(),
-            self.source.clone(),
-            self.destination.clone(),
             "--use-json-log".to_string(),
             "--stats".to_string(),
             "1s".to_string(),
@@ -96,6 +94,9 @@ impl TransferRequest {
         if self.dry_run {
             args.push("--dry-run".to_string());
         }
+        args.push("--".to_string());
+        args.push(self.source.clone());
+        args.push(self.destination.clone());
         args
     }
 
@@ -155,17 +156,18 @@ mod tests {
             req.build_args(),
             vec![
                 "copy",
-                "/home/user/My Docs",
-                "goog:Backup/My Docs",
                 "--use-json-log",
                 "--stats",
                 "1s",
                 "-v",
+                "--",
+                "/home/user/My Docs",
+                "goog:Backup/My Docs",
             ]
         );
         assert_eq!(
             req.preview_string(),
-            "rclone copy '/home/user/My Docs' 'goog:Backup/My Docs' --use-json-log --stats 1s -v"
+            "rclone copy --use-json-log --stats 1s -v -- '/home/user/My Docs' 'goog:Backup/My Docs'"
         );
     }
 
@@ -215,13 +217,14 @@ mod tests {
     fn preserves_trailing_whitespace_in_paths() {
         let req = TransferRequest {
             source: "/mnt/backup ".to_string(),
-            destination: "/mnt/backup".to_string(),
+            destination: "--backup".to_string(),
             mode: TransferMode::Sync,
             dry_run: false,
         };
         assert!(req.validate().is_ok());
         let args = req.build_args();
-        assert_eq!(args[1], "/mnt/backup ");
-        assert_eq!(args[2], "/mnt/backup");
+        let sep_idx = args.iter().position(|a| a == "--").expect("-- separator");
+        assert_eq!(args[sep_idx + 1], "/mnt/backup ");
+        assert_eq!(args[sep_idx + 2], "--backup");
     }
 }
