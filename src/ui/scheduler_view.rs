@@ -1,4 +1,4 @@
-//! Tab 4: In-App Scheduler view with Local/Remote pickers and English UI.
+//! Tab: Automatic Schedules view with aligned 120px form labels and clear CTA hierarchy.
 
 use crate::rclone::command::mode_plain_english_hint;
 use crate::ui::app::{App, Message, RemotePickerTarget, ScheduleForm};
@@ -28,7 +28,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     let mut root = column![
         header,
-        text("Schedules run automatically while the app is open (including when minimized to the System Tray).")
+        text("Schedules run automatically while the app is open (including when minimized to the system tray).")
             .size(12)
             .color(theme::TEXT_MUTED),
     ]
@@ -50,7 +50,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if app.schedules.is_empty() {
         root = root.push(
             container(
-                text("No saved schedules yet. Click '+ New Schedule' to automate a backup or sync.")
+                text("No saved schedules yet. Click '+ New Schedule' to automate a sync.")
                     .size(13)
                     .color(theme::TEXT_MUTED),
             )
@@ -66,7 +66,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
                 .unwrap_or_else(|| "-".to_string());
             let last_str = job.last_status.as_deref().unwrap_or("Never run");
-            let state_label = if job.enabled { "ENABLED" } else { "PAUSED" };
+            let state_label = if job.enabled { "Active" } else { "Paused" };
             let state_color = if job.enabled {
                 theme::ACCENT_SUCCESS
             } else {
@@ -77,12 +77,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 column![
                     row![
                         text(&job.name).size(15),
-                        text(format!("  [{state_label}]")).size(12).color(state_color),
+                        container(text(state_label).size(11).color(state_color))
+                            .padding([2, 8])
+                            .style(theme::badge_style),
                         iced::widget::horizontal_space(),
                         text(job.schedule.label()).size(12).color(theme::ACCENT_PRIMARY),
                     ]
+                    .spacing(8)
                     .align_y(Alignment::Center),
-                    text(format!("{}  |  {}  ->  {}", job.mode.label(), job.source, job.destination))
+                    text(format!("{}  ->  {}", job.source, job.destination))
                         .size(12)
                         .font(iced::Font::MONOSPACE)
                         .color(theme::TEXT_MUTED),
@@ -100,7 +103,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                         theme::with_tooltip(
                             button(text("Run Now").size(12))
                                 .on_press(Message::RunScheduleNow(job.id))
-                                .style(theme::button_danger)
+                                .style(theme::button_primary)
                                 .padding([5, 10]),
                             "Run this scheduled sync immediately (asks for confirmation first).",
                         ),
@@ -149,7 +152,7 @@ fn view_form(form_seq: u64, form: &ScheduleForm) -> Element<'_, Message> {
 
     let cadence_row: Element<'_, Message> = if form.is_daily {
         row![
-            text("Run daily at:").size(13),
+            text("Run daily at:").width(120).size(13),
             text_input("22", &form.daily_hour)
                 .on_input(Message::ScheduleFormHour)
                 .width(50)
@@ -166,7 +169,7 @@ fn view_form(form_seq: u64, form: &ScheduleForm) -> Element<'_, Message> {
         .into()
     } else {
         row![
-            text("Every (minutes):").size(13),
+            text("Every (minutes):").width(120).size(13),
             text_input("60", &form.interval_minutes)
                 .on_input(Message::ScheduleFormInterval)
                 .width(80)
@@ -179,50 +182,63 @@ fn view_form(form_seq: u64, form: &ScheduleForm) -> Element<'_, Message> {
 
     let mut col = column![
         text(title).size(16),
-        text_input("Schedule name (e.g. Daily Documents Backup)", &form.name)
-            .on_input(Message::ScheduleFormName)
-            .padding(6),
         row![
-            text_input("Source (e.g. /home/user/Documents)", &form.source)
+            text("Name:").width(120).size(13),
+            text_input("e.g. Daily Documents Backup", &form.name)
+                .on_input(Message::ScheduleFormName)
+                .padding(6)
+                .width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        row![
+            text("Source:").width(120).size(13),
+            text_input("e.g. /home/user/Documents", &form.source)
                 .on_input(Message::ScheduleFormSource)
                 .padding(6)
                 .width(Length::Fill),
-            button(text("Local Folder").size(12))
-                .on_press(Message::PickScheduleSourceLocal)
-                .style(theme::button_secondary)
-                .padding([6, 10]),
-            button(text("Cloud Remote").size(12))
-                .on_press(Message::OpenRemotePicker(RemotePickerTarget::ScheduleSource(form_seq)))
-                .style(theme::button_secondary)
-                .padding([6, 10]),
+            theme::with_tooltip(
+                button(text("Local Folder").size(12))
+                    .on_press(Message::PickScheduleSourceLocal)
+                    .style(theme::button_secondary)
+                    .padding([6, 10]),
+                "Choose a folder on this computer.",
+            ),
+            theme::with_tooltip(
+                button(text("Cloud Remote").size(12))
+                    .on_press(Message::OpenRemotePicker(RemotePickerTarget::ScheduleSource(form_seq)))
+                    .style(theme::button_secondary)
+                    .padding([6, 10]),
+                "Choose a folder on your cloud storage.",
+            ),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
         row![
-            text_input("Destination (e.g. goog:Backup/Documents)", &form.destination)
+            text("Destination:").width(120).size(13),
+            text_input("e.g. gdrive:Backup/Documents", &form.destination)
                 .on_input(Message::ScheduleFormDestination)
                 .padding(6)
                 .width(Length::Fill),
-            button(text("Local Folder").size(12))
-                .on_press(Message::PickScheduleDestLocal)
-                .style(theme::button_secondary)
-                .padding([6, 10]),
-            button(text("Cloud Remote").size(12))
-                .on_press(Message::OpenRemotePicker(RemotePickerTarget::ScheduleDest(form_seq)))
-                .style(theme::button_secondary)
-                .padding([6, 10]),
+            theme::with_tooltip(
+                button(text("Local Folder").size(12))
+                    .on_press(Message::PickScheduleDestLocal)
+                    .style(theme::button_secondary)
+                    .padding([6, 10]),
+                "Choose a destination folder on this computer.",
+            ),
+            theme::with_tooltip(
+                button(text("Cloud Remote").size(12))
+                    .on_press(Message::OpenRemotePicker(RemotePickerTarget::ScheduleDest(form_seq)))
+                    .style(theme::button_secondary)
+                    .padding([6, 10]),
+                "Choose or create a destination folder on your cloud storage.",
+            ),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
         row![
-            text("Mode:").size(13),
-            theme::with_tooltip(
-                container(text(form.mode.label()).size(12))
-                    .padding([5, 10])
-                    .style(theme::subtle_box_style),
-                "Sync makes Destination match Source exactly: uploads new/changed files and deletes extra files in Destination.",
-            ),
-            iced::widget::horizontal_space(),
+            text("Frequency:").width(120).size(13),
             theme::with_tooltip(
                 button(text("Interval").size(12))
                     .on_press(Message::ScheduleFormKind(false))
@@ -249,20 +265,16 @@ fn view_form(form_seq: u64, form: &ScheduleForm) -> Element<'_, Message> {
         .spacing(8)
         .align_y(Alignment::Center),
         cadence_row,
-    ]
-    .spacing(8);
-
-    col = col.push(
-        theme::with_tooltip(
-            checkbox("Detect renamed files (--track-renames)", form.track_renames)
-                .on_toggle(Message::ScheduleFormTrackRenames)
-                .size(16)
-                .text_size(12),
-            "When you rename or move a file locally, rclone renames it on the cloud instead of re-uploading it.",
-        ),
-    );
-
-    col = col.push(
+        row![
+            iced::widget::Space::with_width(128),
+            theme::with_tooltip(
+                checkbox("Detect renamed or moved files", form.track_renames)
+                    .on_toggle(Message::ScheduleFormTrackRenames)
+                    .size(16)
+                    .text_size(12),
+                "Renames or moves matching files in the cloud instead of deleting and re-uploading them.",
+            ),
+        ],
         container(
             text(mode_plain_english_hint(form.mode))
                 .size(12)
@@ -271,7 +283,8 @@ fn view_form(form_seq: u64, form: &ScheduleForm) -> Element<'_, Message> {
         .padding(8)
         .width(Length::Fill)
         .style(theme::subtle_box_style),
-    );
+    ]
+    .spacing(8);
 
     if let Some(err) = &form.error {
         col = col.push(

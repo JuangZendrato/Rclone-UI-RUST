@@ -137,6 +137,45 @@ pub fn button_secondary(_theme: &Theme, status: button::Status) -> button::Style
     }
 }
 
+/// Pill badge container for subtle status/type tags (`Folder`, `Cloud`, `Active`, `Paused`).
+pub fn badge_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_SUBTLE)),
+        border: Border {
+            radius: 4.0.into(),
+            width: 1.0,
+            color: BORDER_SUBTLE,
+        },
+        text_color: Some(TEXT_MUTED),
+        ..Default::default()
+    }
+}
+
+/// Dedicated top-bar navigation tab style so tabs never compete visually with primary CTAs.
+pub fn tab_button(is_active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let (bg, fg, border_color) = if is_active {
+            (BG_SURFACE, TEXT_PRIMARY, ACCENT_PRIMARY)
+        } else {
+            match status {
+                button::Status::Hovered => (BG_SURFACE, TEXT_PRIMARY, BORDER_SUBTLE),
+                button::Status::Pressed => (BG_SUBTLE, TEXT_PRIMARY, ACCENT_PRIMARY),
+                _ => (BG_WINDOW, TEXT_MUTED, Color::TRANSPARENT),
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: Border {
+                radius: 6.0.into(),
+                width: if is_active { 1.5 } else { 1.0 },
+                color: border_color,
+            },
+            ..Default::default()
+        }
+    }
+}
+
 /// Wraps any widget with a calm dark hover tooltip so everyday users understand every button.
 pub fn with_tooltip<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,

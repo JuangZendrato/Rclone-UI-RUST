@@ -1,4 +1,4 @@
-//! Tab 3: Transparent Live Monitor & Log Viewer (`MAX_LOG_ENTRIES = 5_000`).
+//! Tab: Activity & Logs viewer with collapsible command preview and persistent history.
 
 use crate::ui::app::{format_bytes, format_eta, App, LogFilter, Message};
 use crate::ui::theme;
@@ -15,16 +15,24 @@ pub fn view(app: &App) -> Element<'_, Message> {
         } else {
             0.0
         };
-        let dry_tag = if active.dry_run { " [DRY-RUN]" } else { "" };
+        let tag = if active.dry_run { " [Test Run]" } else { "" };
 
         let mut active_box = column![
-            text(format!("Command{dry_tag}: {}", active.command_preview))
-                .size(12)
-                .font(iced::Font::MONOSPACE),
+            row![
+                text(format!("Syncing{tag}")).size(14).color(theme::ACCENT_PRIMARY),
+                iced::widget::horizontal_space(),
+                theme::with_tooltip(
+                    button(text(if app.show_raw_command { "Hide Command" } else { "Show Command" }).size(12))
+                        .on_press(Message::ToggleRawCommand)
+                        .style(theme::button_secondary)
+                        .padding([4, 10]),
+                    "Show or hide the exact command being executed.",
+                ),
+            ]
+            .align_y(Alignment::Center),
             progress_bar(0.0..=1.0, pct),
             text(format!(
-                "PID {}{dry_tag} | {} / {} ({:.1}%) | Speed: {}/s | ETA: {} | Files: {}/{} | Errors: {}",
-                active.pid,
+                "{} / {} ({:.1}%) | Speed: {}/s | Time left: {} | Files: {}/{} | Errors: {}",
                 format_bytes(s.bytes),
                 format_bytes(s.total_bytes),
                 pct * 100.0,
@@ -38,6 +46,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .font(iced::Font::MONOSPACE),
         ]
         .spacing(6);
+
+        if app.show_raw_command {
+            active_box = active_box.push(
+                text(&active.command_preview)
+                    .size(12)
+                    .font(iced::Font::MONOSPACE)
+                    .color(theme::TEXT_MUTED),
+            );
+        }
 
         if !s.transferring.is_empty() {
             active_box = active_box.push(text("Transferring:").size(12).color(theme::TEXT_MUTED));
@@ -57,10 +74,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
         }
 
         active_box = active_box.push(
-            button(text("Stop Transfer").size(13))
-                .on_press(Message::StopActiveTransfer)
-                .style(theme::button_danger)
-                .padding([6, 14]),
+            theme::with_tooltip(
+                button(text("Stop Transfer").size(13))
+                    .on_press(Message::StopActiveTransfer)
+                    .style(theme::button_danger)
+                    .padding([6, 14]),
+                "Safely stop the current transfer.",
+            ),
         );
 
         root = root.push(
@@ -71,42 +91,53 @@ pub fn view(app: &App) -> Element<'_, Message> {
         );
     } else {
         root = root.push(
-            text("No transfer is currently running. Session logs remain visible below.")
+            text("No transfer is currently running.")
                 .size(13)
                 .color(theme::TEXT_MUTED),
         );
     }
 
-    let filter_btn = |label: &'static str, filter: LogFilter| {
+    let filter_btn = |label: &'static str, filter: LogFilter, tip: &'static str| {
         let selected = app.log_filter == filter;
-        button(text(label).size(12))
-            .on_press(Message::SetLogFilter(filter))
-            .style(if selected {
-                theme::button_primary
-            } else {
-                theme::button_secondary
-            })
-            .padding([5, 10])
+        theme::with_tooltip(
+            button(text(label).size(12))
+                .on_press(Message::SetLogFilter(filter))
+                .style(if selected {
+                    theme::button_primary
+                } else {
+                    theme::button_secondary
+                })
+                .padding([5, 10]),
+            tip,
+        )
     };
 
     let toolbar = row![
-        filter_btn("All", LogFilter::All),
-        filter_btn("Transfers / Info", LogFilter::TransfersOnly),
-        filter_btn("Errors / Warnings", LogFilter::ErrorsOnly),
+        filter_btn("All", LogFilter::All, "Show all log entries."),
+        filter_btn(
+            "Transfers / Info",
+            LogFilter::TransfersOnly,
+            "Show only file transfer and status entries.",
+        ),
+        filter_btn(
+            "Errors / Warnings",
+            LogFilter::ErrorsOnly,
+            "Show only warnings and errors.",
+        ),
         iced::widget::horizontal_space(),
         theme::with_tooltip(
             button(text("Copy Logs").size(12))
                 .on_press_maybe((!app.logs.is_empty()).then_some(Message::CopyLogsToClipboard))
                 .style(theme::button_secondary)
                 .padding([5, 10]),
-            "Copy all session logs to the clipboard.",
+            "Copy all saved logs to the clipboard.",
         ),
         theme::with_tooltip(
             button(text("Clear").size(12))
                 .on_press_maybe((!app.logs.is_empty()).then_some(Message::ClearLogs))
                 .style(theme::button_secondary)
                 .padding([5, 10]),
-            "Clear all saved session logs from the viewer and history.",
+            "Clear all saved logs from this view and your history.",
         ),
     ]
     .spacing(8)
@@ -114,7 +145,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     let log_content: Element<'_, Message> = if app.logs.is_empty() {
         container(
-            text("No activity yet. Start a Dry-Run or Transfer from the Transfer tab to see live progress and logs here.")
+            text("No activity yet. Start a Test Run or Sync from the Sync tab to see live progress and logs here.")
                 .size(13)
                 .color(theme::TEXT_MUTED),
         )
@@ -140,7 +171,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 "warn" | "warning" => Color::from_rgb(1.0, 0.80, 0.45),
                 _ => theme::TEXT_PRIMARY,
             };
-            let dry_tag = if entry.dry_run { "[DRY-RUN] " } else { "" };
+            let dry_tag = if entry.dry_run { "[Test Run] " } else { "" };
             log_col = log_col.push(
                 text(format!(
                     "[{}] [{}] {dry_tag}{}",

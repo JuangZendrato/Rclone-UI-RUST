@@ -32,7 +32,7 @@ pub fn init_tray() -> Result<(TrayHandle, String, String), String> {
     let icon = build_tray_icon()?;
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("Rclone UI RUST")
+        .with_tooltip("Rclone UI")
         .with_icon(icon)
         .build()
         .map_err(|e| format!("Failed to create system tray (ksni): {e}"))?;

@@ -1,11 +1,12 @@
-//! Tab 1: Minimalist English Transfer view, inline live progress/summary,
-//! destructive confirmation modal, and inline Cloud Remote Folder Picker modal.
+//! Tab 1: Minimalist Sync view, inline live progress/summary,
+//! plain-English confirmation modal, and inline Cloud Remote Folder Picker modal.
 
+use crate::history::RunSummary;
 use crate::rclone::browser;
 use crate::rclone::command::{mode_plain_english_hint, TransferRequest};
 use crate::ui::app::{
-    format_bytes, format_eta, App, ConfirmAction, ConfirmModal, Message, RemotePickerModal,
-    RemotePickerTarget, Tab,
+    format_bytes, format_eta, ActiveTransfer, App, ConfirmAction, ConfirmModal, Message,
+    RemotePickerModal, RemotePickerTarget, Tab,
 };
 use crate::ui::theme;
 use iced::widget::{
@@ -15,8 +16,8 @@ use iced::{Alignment, Color, Element, Length};
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let source_row = row![
-        text("Source:").width(110).size(14),
-        text_input("e.g. /home/user/Documents or goog:Backup", &app.source_input)
+        text("Source:").width(120).size(14),
+        text_input("e.g. /home/user/Documents or gdrive:Backup", &app.source_input)
             .on_input(Message::SourceChanged)
             .padding(8)
             .width(Length::Fill),
@@ -25,22 +26,22 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .on_press(Message::PickSourceFolder)
                 .style(theme::button_secondary)
                 .padding([8, 12]),
-            "Pick a folder on this computer as the Source.",
+            "Choose a folder on this computer.",
         ),
         theme::with_tooltip(
             button(text("Cloud Remote").size(13))
                 .on_press(Message::OpenRemotePicker(RemotePickerTarget::TransferSource))
                 .style(theme::button_secondary)
                 .padding([8, 12]),
-            "Browse and pick a folder on your Cloud Remote (e.g. Google Drive).",
+            "Choose a folder on your cloud storage (e.g. Google Drive).",
         ),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
 
     let dest_row = row![
-        text("Destination:").width(110).size(14),
-        text_input("e.g. goog:Backup/Documents", &app.destination_input)
+        text("Destination:").width(120).size(14),
+        text_input("e.g. gdrive:Backup/Documents", &app.destination_input)
             .on_input(Message::DestinationChanged)
             .padding(8)
             .width(Length::Fill),
@@ -49,26 +50,14 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .on_press(Message::PickDestinationFolder)
                 .style(theme::button_secondary)
                 .padding([8, 12]),
-            "Pick a folder on this computer as the Destination.",
+            "Choose a destination folder on this computer.",
         ),
         theme::with_tooltip(
             button(text("Cloud Remote").size(13))
                 .on_press(Message::OpenRemotePicker(RemotePickerTarget::TransferDest))
                 .style(theme::button_secondary)
                 .padding([8, 12]),
-            "Browse and pick (or create) a folder on your Cloud Remote.",
-        ),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    let mode_row = row![
-        text("Mode:").width(110).size(14),
-        theme::with_tooltip(
-            container(text(app.mode.label()).size(13))
-                .padding([7, 14])
-                .style(theme::card_style),
-            "Sync makes Destination match Source exactly: uploads new/changed files and deletes extra files in Destination.",
+            "Choose or create a destination folder on your cloud storage.",
         ),
     ]
     .spacing(8)
@@ -87,17 +76,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let can_swap = !is_busy
         && (!app.source_input.trim().is_empty() || !app.destination_input.trim().is_empty());
 
-    let swap_row = row![
-        iced::widget::Space::with_width(118),
+    let rename_row = row![
+        iced::widget::Space::with_width(128),
         theme::with_tooltip(
-            button(text("Swap Source <-> Destination").size(12))
-                .on_press_maybe(can_swap.then_some(Message::SwapPaths))
-                .style(theme::button_secondary)
-                .padding([5, 12]),
-            "Flip Source and Destination paths (useful when switching between backup and restore).",
+            checkbox("Detect renamed or moved files", app.track_renames)
+                .on_toggle(Message::ToggleTrackRenames)
+                .size(16)
+                .text_size(13),
+            "Renames or moves matching files in the cloud instead of deleting and re-uploading them.",
         ),
-    ]
-    .align_y(Alignment::Center);
+    ];
 
     let toggle_label = if app.show_raw_command {
         "Hide Command"
@@ -115,7 +103,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     .on_press(Message::ToggleRawCommand)
                     .style(theme::button_secondary)
                     .padding([4, 10]),
-                "Show or hide the exact rclone terminal command that will run.",
+                "Show or hide the exact rclone command that will run.",
             ),
         ]
         .spacing(12)
@@ -138,55 +126,48 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .style(theme::subtle_box_style);
 
     let dry_run_btn = theme::with_tooltip(
-        button(text("Test (Dry-Run)").size(14))
+        button(text("Test Run").size(14))
             .on_press_maybe(can_start.then_some(Message::RequestDryRun))
             .style(theme::button_secondary)
             .padding([10, 18]),
-        "Safe simulation: previews which files would be copied, renamed, or deleted without changing anything.",
+        "Preview which files will be copied, renamed, or deleted without making any changes.",
     );
 
     let run_btn = theme::with_tooltip(
         button(text("Run Now").size(14))
             .on_press_maybe(can_start.then_some(Message::RequestRun))
-            .style(theme::button_danger)
+            .style(theme::button_primary)
             .padding([10, 18]),
-        "Start syncing real files now. You will see a confirmation step before anything is modified.",
+        "Start syncing files. You will be asked to confirm before any changes are made.",
     );
 
-    let mut action_row = row![dry_run_btn, run_btn]
-        .spacing(12)
+    let swap_btn = theme::with_tooltip(
+        button(text("Swap Source & Destination").size(13))
+            .on_press_maybe(can_swap.then_some(Message::SwapPaths))
+            .style(theme::button_secondary)
+            .padding([10, 14]),
+        "Swap the Source and Destination folders.",
+    );
+
+    let mut action_row = row![dry_run_btn, run_btn, swap_btn]
+        .spacing(10)
         .align_y(Alignment::Center);
     if !is_valid {
         action_row = action_row.push(
-            text("Choose both a Source and Destination to enable actions.")
+            text("Select both a Source and a Destination to continue.")
                 .size(12)
                 .color(theme::TEXT_MUTED),
         );
     }
 
-    let mut content = column![
-        text("Sync Folders").size(20),
-        source_row,
-        swap_row,
-        dest_row,
-        mode_row,
-    ]
-    .spacing(12);
+    let form_card = container(
+        column![source_row, dest_row, rename_row, summary_box, action_row].spacing(12),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(theme::card_style);
 
-    content = content.push(
-        row![
-            iced::widget::Space::with_width(118),
-            theme::with_tooltip(
-                checkbox("Detect renamed files (--track-renames)", app.track_renames)
-                    .on_toggle(Message::ToggleTrackRenames)
-                    .size(16)
-                    .text_size(13),
-                "When you rename or move a file locally, rclone renames it on the cloud instead of re-uploading it.",
-            ),
-        ],
-    );
-
-    content = content.push(summary_box).push(action_row);
+    let mut content = column![text("Sync Folders").size(20), form_card].spacing(14);
 
     if let Some(err) = &app.transfer_error {
         content = content.push(
@@ -209,7 +190,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .into()
 }
 
-fn view_inline_progress(active: &crate::ui::app::ActiveTransfer) -> Element<'_, Message> {
+fn view_inline_progress(active: &ActiveTransfer) -> Element<'_, Message> {
     let s = &active.stats;
     let pct = if s.total_bytes > 0 {
         (s.bytes as f32 / s.total_bytes as f32).clamp(0.0, 1.0)
@@ -217,30 +198,35 @@ fn view_inline_progress(active: &crate::ui::app::ActiveTransfer) -> Element<'_, 
         0.0
     };
     let heading = if active.dry_run {
-        "Running Dry-Run (Simulation — no files will be modified)..."
+        "Running Test Preview (no files will be modified)..."
     } else {
-        "Transferring files..."
+        "Syncing files..."
     };
 
     let mut box_col = column![
         row![
             text(heading).size(14).color(theme::ACCENT_PRIMARY),
             iced::widget::horizontal_space(),
-            button(text("View Full Logs").size(12))
-                .on_press(Message::SelectTab(Tab::Monitor))
-                .style(theme::button_secondary)
-                .padding([4, 10]),
-            button(text("Stop").size(12))
-                .on_press(Message::StopActiveTransfer)
-                .style(theme::button_danger)
-                .padding([4, 12]),
+            theme::with_tooltip(
+                button(text("View Full Logs").size(12))
+                    .on_press(Message::SelectTab(Tab::Monitor))
+                    .style(theme::button_secondary)
+                    .padding([4, 10]),
+                "Open the Activity & Logs tab for full details.",
+            ),
+            theme::with_tooltip(
+                button(text("Stop").size(12))
+                    .on_press(Message::StopActiveTransfer)
+                    .style(theme::button_danger)
+                    .padding([4, 12]),
+                "Safely stop the current transfer.",
+            ),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
         progress_bar(0.0..=1.0, pct),
         text(format!(
-            "PID {} | {} / {} ({:.1}%) | Speed: {}/s | ETA: {} | Files: {}/{} | Errors: {}",
-            active.pid,
+            "{} / {} ({:.1}%) | Speed: {}/s | Time left: {} | Files: {}/{} | Errors: {}",
             format_bytes(s.bytes),
             format_bytes(s.total_bytes),
             pct * 100.0,
@@ -271,7 +257,7 @@ fn view_inline_progress(active: &crate::ui::app::ActiveTransfer) -> Element<'_, 
         .into()
 }
 
-fn view_inline_summary(summary: &crate::history::RunSummary) -> Element<'_, Message> {
+fn view_inline_summary(summary: &RunSummary) -> Element<'_, Message> {
     let title_color = if summary.success {
         theme::ACCENT_SUCCESS
     } else if summary.cancelled {
@@ -279,7 +265,7 @@ fn view_inline_summary(summary: &crate::history::RunSummary) -> Element<'_, Mess
     } else {
         theme::ACCENT_DANGER
     };
-    let tag = if summary.dry_run { " [DRY-RUN]" } else { "" };
+    let tag = if summary.dry_run { " [Test Run]" } else { "" };
     let prefix = summary
         .schedule_name
         .as_ref()
@@ -292,14 +278,20 @@ fn view_inline_summary(summary: &crate::history::RunSummary) -> Element<'_, Mess
                 .size(14)
                 .color(title_color),
             iced::widget::horizontal_space(),
-            button(text("View Full Logs").size(12))
-                .on_press(Message::SelectTab(Tab::Monitor))
-                .style(theme::button_secondary)
-                .padding([4, 10]),
-            button(text("Dismiss").size(12))
-                .on_press(Message::DismissRunSummary)
-                .style(theme::button_secondary)
-                .padding([4, 10]),
+            theme::with_tooltip(
+                button(text("View Full Logs").size(12))
+                    .on_press(Message::SelectTab(Tab::Monitor))
+                    .style(theme::button_secondary)
+                    .padding([4, 10]),
+                "Open the Activity & Logs tab for full details.",
+            ),
+            theme::with_tooltip(
+                button(text("Dismiss").size(12))
+                    .on_press(Message::DismissRunSummary)
+                    .style(theme::button_secondary)
+                    .padding([4, 10]),
+                "Hide this summary card.",
+            ),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
@@ -330,38 +322,72 @@ fn view_inline_summary(summary: &crate::history::RunSummary) -> Element<'_, Mess
         .into()
 }
 
-pub fn view_confirm_modal(modal: &ConfirmModal) -> Element<'_, Message> {
+pub fn view_confirm_modal(modal: &ConfirmModal, show_command: bool) -> Element<'_, Message> {
     let (title, proceed_label) = match &modal.action {
-        ConfirmAction::StartTransfer { .. } => ("Confirm Destructive Operation", "Yes, Run Now"),
-        ConfirmAction::SaveSchedule { .. } => ("Confirm Destructive Schedule", "Save Schedule"),
+        ConfirmAction::StartTransfer { .. } => ("Confirm Sync", "Yes, Start Sync"),
+        ConfirmAction::SaveSchedule { .. } => ("Confirm Scheduled Sync", "Save Schedule"),
     };
-
-    let mode_warning =
-        "Sync will mirror Source to Destination and DELETE extra files in Destination.";
 
     let mut card = column![
         text(title).size(20),
-        text(mode_warning).size(14),
-        text("Command to be executed:").size(12).color(theme::TEXT_MUTED),
+        text("Sync will make Destination match Source and delete extra files in Destination that are not in Source.")
+            .size(14),
         container(
-            text(modal.request.preview_string())
-                .size(13)
-                .font(iced::Font::MONOSPACE)
+            column![
+                row![
+                    text("Source:").width(100).size(13).color(theme::TEXT_MUTED),
+                    text(&modal.request.source)
+                        .size(13)
+                        .font(iced::Font::MONOSPACE),
+                ]
+                .spacing(8),
+                row![
+                    text("Destination:").width(100).size(13).color(theme::TEXT_MUTED),
+                    text(&modal.request.destination)
+                        .size(13)
+                        .font(iced::Font::MONOSPACE),
+                ]
+                .spacing(8),
+            ]
+            .spacing(6),
         )
-        .padding(10)
+        .padding(12)
         .width(Length::Fill)
         .style(theme::subtle_box_style),
     ]
     .spacing(12);
 
     if modal.bare_remote_warning {
-        let root_warn =
-            "WARNING: Destination is a bare remote root (e.g. 'goog:')! Sync can delete existing files at the root of your cloud drive.";
         card = card.push(
-            container(text(root_warn).size(13))
-                .padding(12)
-                .width(Length::Fill)
-                .style(theme::error_box_style),
+            container(
+                text("Warning: You selected the top-level root of your cloud drive (e.g. 'gdrive:'). Syncing here may delete existing files across your entire cloud drive.")
+                    .size(13),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(theme::error_box_style),
+        );
+    }
+
+    card = card.push(
+        row![
+            button(text(if show_command { "Hide Command" } else { "Show Command" }).size(12))
+                .on_press(Message::ToggleConfirmCommand)
+                .style(theme::button_secondary)
+                .padding([5, 10]),
+        ],
+    );
+
+    if show_command {
+        card = card.push(
+            container(
+                text(modal.request.preview_string())
+                    .size(12)
+                    .font(iced::Font::MONOSPACE),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(theme::subtle_box_style),
         );
     }
 
@@ -396,19 +422,19 @@ pub fn view_remote_picker_modal<'a>(
     app: &'a App,
     picker: &'a RemotePickerModal,
 ) -> Element<'a, Message> {
-    let mut remote_row = row![text("Remotes:").size(13).color(theme::TEXT_MUTED)].spacing(8);
+    let mut remote_row = row![text("Cloud accounts:").size(13).color(theme::TEXT_MUTED)].spacing(8);
     if app.remotes_loading && app.remotes.is_empty() {
-        remote_row = remote_row.push(text("Loading remotes...").size(13));
+        remote_row = remote_row.push(text("Loading cloud accounts...").size(13));
     } else if app.remotes.is_empty() {
         remote_row = remote_row.push(
-            text("No rclone remotes found. Configure one with 'rclone config'.")
+            text("No cloud accounts found. Add one in a terminal with 'rclone config', then refresh.")
                 .size(13)
                 .color(Color::from_rgb(1.0, 0.72, 0.72)),
         );
     } else {
         for r in &app.remotes {
             let is_sel = picker.selected_remote.as_deref() == Some(r.as_str());
-            let btn = button(text(format!("[CLOUD] {r}:")).size(12))
+            let btn = button(text(format!("Cloud: {r}:")).size(12))
                 .on_press(Message::RemotePickerSelectRemote(r.clone()))
                 .padding([6, 10]);
             remote_row = remote_row.push(if is_sel {
@@ -428,7 +454,7 @@ pub fn view_remote_picker_modal<'a>(
             .padding([6, 12]),
         container(
             text(if picker.current_path.is_empty() {
-                "No remote selected"
+                "No cloud account selected"
             } else {
                 &picker.current_path
             })
@@ -471,7 +497,7 @@ pub fn view_remote_picker_modal<'a>(
             for dir in dirs {
                 let next_path = browser::join_path(&picker.current_path, &dir.name);
                 col = col.push(
-                    button(text(format!("[DIR] {}", dir.name)).size(13))
+                    button(text(format!("Folder: {}", dir.name)).size(13))
                         .on_press(Message::RemotePickerNavigate(next_path))
                         .style(theme::button_secondary)
                         .width(Length::Fill)
@@ -484,14 +510,14 @@ pub fn view_remote_picker_modal<'a>(
                 .into()
         }
     } else {
-        container(text("Select a cloud remote above.").size(13).color(theme::TEXT_MUTED))
+        container(text("Select a cloud account above.").size(13).color(theme::TEXT_MUTED))
             .padding(16)
             .into()
     };
 
     let subfolder_row = row![
         text("New subfolder (optional):").size(13),
-        text_input("e.g. Backups/2026", &picker.new_subfolder_name)
+        text_input("Optional: type a new folder name to create during sync", &picker.new_subfolder_name)
             .on_input(Message::RemotePickerNewFolderChanged)
             .padding(7)
             .width(Length::Fill),
@@ -507,7 +533,7 @@ pub fn view_remote_picker_modal<'a>(
     };
 
     let card = column![
-        text("Select Cloud Remote Folder").size(18),
+        text("Select Cloud Folder").size(18),
         remote_row,
         nav_row,
         container(folder_list)

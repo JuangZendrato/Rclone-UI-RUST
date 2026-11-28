@@ -20,13 +20,6 @@ impl TransferMode {
         }
     }
 
-    /// Returns a clean label for UI display (hover tooltip provides full details).
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Sync => "Sync",
-        }
-    }
-
     /// Returns true if the mode can delete files (requires explicit confirmation).
     pub fn is_destructive(self) -> bool {
         matches!(self, Self::Sync)
@@ -62,13 +55,13 @@ pub struct TransferRequest {
 /// Errors produced when locating rclone or validating a transfer request.
 #[derive(Debug, Error)]
 pub enum CommandBuildError {
-    #[error("'rclone' binary was not found in system $PATH.")]
+    #[error("Rclone is not installed or could not be found on this system.")]
     RcloneNotFound,
-    #[error("Source cannot be empty.")]
+    #[error("Please select a Source folder.")]
     EmptySource,
-    #[error("Destination cannot be empty.")]
+    #[error("Please select a Destination folder.")]
     EmptyDestination,
-    #[error("Source and Destination cannot be identical.")]
+    #[error("Source and Destination must be different folders.")]
     SameSourceAndDestination,
 }
 

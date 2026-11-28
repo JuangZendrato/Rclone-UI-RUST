@@ -1,6 +1,6 @@
-//! Tab: Cloud Drive Mount view (`rclone mount`) with auto-mount option and Open in Dolphin.
+//! Tab: Cloud Drive Mount view (`rclone mount`) with locked inputs while mounted.
 
-use crate::rclone::mount::{mount_preview_string, validate_and_prepare_mount_point};
+use crate::rclone::mount::mount_preview_string;
 use crate::ui::app::{App, Message, RemotePickerTarget};
 use crate::ui::theme;
 use iced::widget::{button, checkbox, column, container, row, scrollable, text, text_input};
@@ -9,48 +9,56 @@ use iced::{Alignment, Element, Length};
 pub fn view(app: &App) -> Element<'_, Message> {
     let is_mounted = app.active_mount.is_some();
 
+    let remote_input = text_input("e.g. gdrive:", &app.mount_config.remote_path).padding(8).width(Length::Fill);
+    let remote_input = if is_mounted {
+        remote_input
+    } else {
+        remote_input.on_input(Message::MountRemoteChanged)
+    };
+
     let remote_row = row![
-        text("Cloud Remote:").width(130).size(14),
-        text_input("e.g. goog:", &app.mount_config.remote_path)
-            .on_input(Message::MountRemoteChanged)
-            .padding(8)
-            .width(Length::Fill),
+        text("Cloud Remote:").width(120).size(14),
+        remote_input,
         theme::with_tooltip(
-            button(text("Cloud Remote").size(13))
+            button(text("Browse Cloud").size(13))
                 .on_press_maybe((!is_mounted).then_some(Message::OpenRemotePicker(RemotePickerTarget::MountRemote)))
                 .style(theme::button_secondary)
                 .padding([8, 12]),
-            "Browse and choose which cloud drive or subfolder to mount.",
+            "Choose which cloud drive or folder to mount.",
         ),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
 
+    let mount_input = text_input("e.g. /home/user/My Drive", &app.mount_config.mount_point).padding(8).width(Length::Fill);
+    let mount_input = if is_mounted {
+        mount_input
+    } else {
+        mount_input.on_input(Message::MountPointChanged)
+    };
+
     let mount_point_row = row![
-        text("Mount Folder:").width(130).size(14),
-        text_input("e.g. /home/juangz/My Drive", &app.mount_config.mount_point)
-            .on_input(Message::MountPointChanged)
-            .padding(8)
-            .width(Length::Fill),
+        text("Mount Folder:").width(120).size(14),
+        mount_input,
         theme::with_tooltip(
             button(text("Local Folder").size(13))
                 .on_press_maybe((!is_mounted).then_some(Message::PickMountPointFolder))
                 .style(theme::button_secondary)
                 .padding([8, 12]),
-            "Choose an empty local folder on your PC where the cloud drive will appear.",
+            "Choose an empty local folder on your computer where the cloud drive will appear.",
         ),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
 
     let auto_mount_row = row![
-        iced::widget::Space::with_width(138),
+        iced::widget::Space::with_width(128),
         theme::with_tooltip(
             checkbox("Connect automatically when app opens", app.mount_config.auto_mount)
                 .on_toggle(Message::ToggleAutoMount)
                 .size(16)
                 .text_size(13),
-            "Automatically mount this cloud drive as soon as you open Rclone UI RUST, so Dolphin is ready right away.",
+            "Automatically connect this cloud drive when the app opens.",
         ),
     ];
 
@@ -61,7 +69,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     };
     let mut info_col = column![
         row![
-            text("Access your Google Drive directly in Dolphin without storing duplicate copies on your PC.")
+            text("Access your cloud files directly in your file manager without storing duplicate copies on your PC.")
                 .size(13)
                 .color(theme::TEXT_MUTED)
                 .width(Length::Fill),
@@ -70,7 +78,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     .on_press(Message::ToggleMountCommand)
                     .style(theme::button_secondary)
                     .padding([4, 10]),
-                "Show or hide the exact rclone mount terminal command.",
+                "Show or hide the exact mount command.",
             ),
         ]
         .spacing(12)
@@ -98,13 +106,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let can_mount = !is_mounted
         && !app.mount_config.remote_path.trim().is_empty()
         && !app.mount_config.mount_point.trim().is_empty();
-    let _ = validate_and_prepare_mount_point;
 
     let mount_btn: Element<'_, Message> = if is_mounted {
         theme::with_tooltip(
             button(text("Unmount").size(14))
                 .on_press(Message::StopMount)
-                .style(theme::button_danger)
+                .style(theme::button_secondary)
                 .padding([10, 18]),
             "Safely disconnect the mounted cloud drive from your local folder.",
         )
@@ -114,29 +121,35 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .on_press_maybe(can_mount.then_some(Message::StartMount))
                 .style(theme::button_primary)
                 .padding([10, 18]),
-            "Connect your cloud drive to the local Mount Folder so you can browse and open files in Dolphin.",
+            "Connect your cloud drive to the local Mount Folder so you can browse and open files.",
         )
     };
 
     let open_btn = theme::with_tooltip(
-        button(text("Open in Dolphin").size(14))
+        button(text("Open Folder").size(14))
             .on_press_maybe(is_mounted.then_some(Message::OpenMountedFolder))
             .style(theme::button_secondary)
             .padding([10, 18]),
-        "Open the mounted folder directly in Dolphin file manager.",
+        "Open the mounted folder in your file manager.",
     );
 
-    let mut content = column![
-        text("Mount Cloud Drive").size(20),
-        remote_row,
-        mount_point_row,
-        auto_mount_row,
-        info_box,
-        row![mount_btn, open_btn]
-            .spacing(12)
-            .align_y(Alignment::Center),
-    ]
-    .spacing(12);
+    let form_card = container(
+        column![
+            remote_row,
+            mount_point_row,
+            auto_mount_row,
+            info_box,
+            row![mount_btn, open_btn]
+                .spacing(12)
+                .align_y(Alignment::Center),
+        ]
+        .spacing(12),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(theme::card_style);
+
+    let mut content = column![text("Mount Cloud Drive").size(20), form_card].spacing(14);
 
     if let Some(err) = &app.mount_error {
         content = content.push(
@@ -151,14 +164,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
         content = content.push(
             container(
                 column![
-                    text(format!("Connected (PID {})", active.pid))
-                        .size(14)
-                        .color(theme::ACCENT_SUCCESS),
+                    text("Connected").size(14).color(theme::ACCENT_SUCCESS),
                     text(format!("{}  ->  {}", active.remote_path, active.mount_point))
                         .size(12)
                         .font(iced::Font::MONOSPACE)
                         .color(theme::TEXT_PRIMARY),
-                    text("Keep Rclone UI RUST running (or minimized to System Tray) to keep this folder accessible in Dolphin.")
+                    text("Keep this app running (or minimized to the system tray) to keep the mounted folder accessible.")
                         .size(12)
                         .color(theme::TEXT_MUTED),
                 ]
@@ -171,7 +182,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     } else {
         content = content.push(
             container(
-                text("Not mounted. Click 'Mount' to make your Cloud Remote accessible inside Dolphin.")
+                text("Not mounted. Click Mount to access your cloud folder on this computer.")
                     .size(13)
                     .color(theme::TEXT_MUTED),
             )

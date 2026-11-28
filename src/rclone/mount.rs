@@ -42,7 +42,6 @@ impl Default for MountConfig {
 pub enum MountEvent {
     Started {
         pid: u32,
-        command_preview: String,
     },
     Log(String),
     Stopped {
@@ -130,7 +129,6 @@ pub async fn run_mount(
     };
 
     let args = build_mount_args(&remote_path, &mount_point);
-    let preview = mount_preview_string(&remote_path, &mount_point);
 
     let mut cmd = Command::new(bin);
     cmd.args(&args)
@@ -182,10 +180,7 @@ pub async fn run_mount(
 
     let pid = child.id().unwrap_or(0);
     let _ = sender
-        .send(MountEvent::Started {
-            pid,
-            command_preview: preview,
-        })
+        .send(MountEvent::Started { pid })
         .await;
 
     let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<String>(256);

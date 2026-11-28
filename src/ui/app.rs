@@ -163,6 +163,7 @@ pub struct App {
     pub mode: TransferMode,
     pub track_renames: bool,
     pub show_raw_command: bool,
+    pub show_confirm_command: bool,
     pub transfer_error: Option<String>,
     pub confirm_modal: Option<ConfirmModal>,
     pub remote_picker: Option<RemotePickerModal>,
@@ -231,6 +232,7 @@ pub enum Message {
     RequestDryRun,
     RequestRun,
     ToggleRawCommand,
+    ToggleConfirmCommand,
     DismissRunSummary,
     ConfirmModalProceed,
     ConfirmModalCancel,
@@ -347,6 +349,7 @@ impl App {
             mode: TransferMode::Sync,
             track_renames: false,
             show_raw_command: false,
+            show_confirm_command: false,
             transfer_error: None,
             confirm_modal: None,
             remote_picker: None,
@@ -406,10 +409,10 @@ impl App {
 
     pub fn title(&self, _window: window::Id) -> String {
         if let Some(active) = &self.active_transfer {
-            let tag = if active.dry_run { " [DRY-RUN]" } else { "" };
-            format!("Rclone UI RUST — ACTIVE{tag} (PID {})", active.pid)
+            let tag = if active.dry_run { " [Test Run]" } else { "" };
+            format!("Rclone UI — Syncing{tag}")
         } else {
-            "Rclone UI RUST".to_string()
+            "Rclone UI".to_string()
         }
     }
 
@@ -467,7 +470,7 @@ impl App {
                     }
                     if has_active || has_mount {
                         self.last_status_banner = Some(
-                            "STOPPING — Waiting for rclone to stop before exiting...".to_string(),
+                            "Stopping active transfers before exiting...".to_string(),
                         );
                     }
                     Task::none()
@@ -498,7 +501,7 @@ impl App {
                     }
                     if has_active || has_mount {
                         self.last_status_banner = Some(
-                            "STOPPING — Waiting for rclone to stop before exiting...".to_string(),
+                            "Stopping active transfers before exiting...".to_string(),
                         );
                     }
                     Task::none()
@@ -578,6 +581,7 @@ impl App {
                     return Task::none();
                 }
                 if req.mode.is_destructive() {
+                    self.show_confirm_command = false;
                     self.confirm_modal = Some(ConfirmModal {
                         bare_remote_warning: is_destructive_bare_root(
                             req.mode,
@@ -597,6 +601,10 @@ impl App {
             }
             Message::ToggleRawCommand => {
                 self.show_raw_command = !self.show_raw_command;
+                Task::none()
+            }
+            Message::ToggleConfirmCommand => {
+                self.show_confirm_command = !self.show_confirm_command;
                 Task::none()
             }
             Message::DismissRunSummary => {
@@ -761,11 +769,7 @@ impl App {
             Message::StopActiveTransfer => {
                 let dry_run = self.active_transfer.as_ref().is_some_and(|a| a.dry_run);
                 self.cancel_active_if_any();
-                self.push_log(
-                    "warn",
-                    "Sending stop signal (SIGTERM) to rclone...",
-                    dry_run,
-                );
+                self.push_log("warn", "Stopping transfer...", dry_run);
                 Task::none()
             }
             Message::RunnerEvent(event) => self.handle_runner_event(event),
@@ -934,6 +938,7 @@ impl App {
                         return Task::none();
                     }
                     if req.mode.is_destructive() {
+                        self.show_confirm_command = false;
                         self.confirm_modal = Some(ConfirmModal {
                             bare_remote_warning: is_destructive_bare_root(
                                 req.mode,
@@ -1164,7 +1169,7 @@ impl App {
     pub fn view(&self, _window: window::Id) -> Element<'_, Message> {
         let top_bar = self.view_top_bar();
         let body: Element<'_, Message> = if let Some(modal) = &self.confirm_modal {
-            transfer_view::view_confirm_modal(modal)
+            transfer_view::view_confirm_modal(modal, self.show_confirm_command)
         } else if let Some(picker) = &self.remote_picker {
             transfer_view::view_remote_picker_modal(self, picker)
         } else {
@@ -1188,80 +1193,62 @@ impl App {
     }
 
     fn view_top_bar(&self) -> Element<'_, Message> {
-        let tab_btn = |label: &'static str, tab: Tab| {
+        let tab_btn = |label: &'static str, tab: Tab, tip: &'static str| {
             let is_active = self.active_tab == tab;
-            let btn = button(text(label).size(14))
-                .on_press(Message::SelectTab(tab))
-                .padding([6, 12]);
-            if is_active {
-                btn.style(theme::button_primary)
-            } else {
-                btn.style(theme::button_secondary)
-            }
+            theme::with_tooltip(
+                button(text(label).size(14))
+                    .on_press(Message::SelectTab(tab))
+                    .style(theme::tab_button(is_active))
+                    .padding([6, 12]),
+                tip,
+            )
         };
 
         let tabs = row![
-            tab_btn("Sync", Tab::Transfer),
-            tab_btn("Mount", Tab::Mount),
-            tab_btn("Browse", Tab::Browser),
-            tab_btn("Activity & Logs", Tab::Monitor),
-            tab_btn("Schedules", Tab::Scheduler),
+            tab_btn("Sync", Tab::Transfer, "Sync files and folders between your computer and cloud storage."),
+            tab_btn("Mount", Tab::Mount, "Connect a cloud folder so you can browse and open it directly in your file manager."),
+            tab_btn("Browse", Tab::Browser, "Explore local and cloud folders."),
+            tab_btn("Activity & Logs", Tab::Monitor, "View live transfer progress and saved session logs."),
+            tab_btn("Schedules", Tab::Scheduler, "Manage recurring automatic sync schedules."),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
 
         let status_pill: Element<'_, Message> = if let Some(active) = &self.active_transfer {
-            let tag = if active.dry_run { " [DRY-RUN]" } else { "" };
+            let tag = if active.dry_run { " [Test Run]" } else { "" };
             let pct = if active.stats.total_bytes > 0 {
                 (active.stats.bytes as f64 / active.stats.total_bytes as f64 * 100.0).min(100.0)
             } else {
                 0.0
             };
-            let label = format!(
-                "ACTIVE{tag} | PID {} | {}/s | {:.0}% | ETA {}",
-                active.pid,
-                format_bytes(active.stats.speed as u64),
-                pct,
-                format_eta(active.stats.eta)
-            );
-            row![
-                container(
-                    text(label)
-                        .size(12)
-                        .font(iced::Font::MONOSPACE)
-                        .color(Color::from_rgb(0.88, 0.95, 1.0))
-                )
-                .padding([6, 10])
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgb(0.08, 0.25, 0.42))),
-                    border: Border {
-                        radius: 6.0.into(),
-                        width: 1.0,
-                        color: theme::ACCENT_PRIMARY,
-                    },
-                    ..Default::default()
-                }),
-                theme::with_tooltip(
-                    button(text("Stop").size(13))
-                        .on_press(Message::StopActiveTransfer)
-                        .style(theme::button_danger)
-                        .padding([6, 12]),
-                    "Safely stop the running rclone process (sends SIGTERM first).",
-                ),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
+            let label = format!("Syncing{tag} • {:.0}%", pct);
+            container(
+                text(label)
+                    .size(12)
+                    .font(iced::Font::MONOSPACE)
+                    .color(Color::from_rgb(0.88, 0.95, 1.0)),
+            )
+            .padding([6, 10])
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.08, 0.25, 0.42))),
+                border: Border {
+                    radius: 6.0.into(),
+                    width: 1.0,
+                    color: theme::ACCENT_PRIMARY,
+                },
+                ..Default::default()
+            })
             .into()
         } else {
-            let default_idle = if self.active_mount.is_some() {
-                "MOUNTED — My Drive connected"
-            } else {
-                "IDLE — Ready"
-            };
+            let mounted_label = self
+                .active_mount
+                .as_ref()
+                .map(|m| format!("Mounted: {}", m.remote_path));
             let idle_text = self
                 .last_status_banner
-                .as_deref()
-                .unwrap_or(default_idle);
+                .clone()
+                .or(mounted_label)
+                .unwrap_or_else(|| "Ready".to_string());
             container(text(idle_text).size(13).color(Color::from_rgb(0.75, 0.92, 0.78)))
                 .padding([6, 10])
                 .style(|_| container::Style {
@@ -1344,7 +1331,7 @@ impl App {
                     active.command_preview = command_preview;
                     active.dry_run = dry_run;
                 }
-                self.push_log("info", format!("rclone process running (PID {pid})"), dry_run);
+                self.push_log("info", "Transfer started", dry_run);
                 Task::none()
             }
             RunnerEvent::Line(parsed) => {
@@ -1395,14 +1382,14 @@ impl App {
                     "Stopped by user".to_string()
                 } else if success {
                     if dry_run {
-                        "Dry-Run completed — No files were modified".to_string()
+                        "Test run completed — No files were modified".to_string()
                     } else {
                         "Transfer completed successfully".to_string()
                     }
                 } else {
-                    format!("Failed (Exit Code {})", exit_code.unwrap_or(-1))
+                    format!("Transfer failed (error code {})", exit_code.unwrap_or(-1))
                 };
-                self.last_status_banner = Some(format!("IDLE — {summary}"));
+                self.last_status_banner = Some(summary.clone());
                 let level = if !cancelled && exit_code != Some(0) {
                     "error"
                 } else {
@@ -1446,9 +1433,9 @@ impl App {
                     let title = if let Some(name) = &schedule_name {
                         format!("Schedule '{name}'")
                     } else if dry_run {
-                        "Rclone Dry-Run".to_string()
+                        "Test Run Complete".to_string()
                     } else {
-                        "Rclone Transfer".to_string()
+                        "Sync Complete".to_string()
                     };
                     history::send_desktop_notification(title, summary);
                 }
@@ -1461,7 +1448,7 @@ impl App {
             RunnerEvent::FailedToStart(err) => {
                 let failed = self.active_transfer.take();
                 self.transfer_error = Some(err.clone());
-                self.last_status_banner = Some(format!("IDLE — Failed to start: {err}"));
+                self.last_status_banner = Some(format!("Failed to start: {err}"));
                 self.push_log("error", &err, dry_run);
                 let schedule_name = failed
                     .as_ref()
@@ -1542,14 +1529,11 @@ impl App {
 
     fn handle_mount_event(&mut self, event: MountEvent) -> Task<Message> {
         match event {
-            MountEvent::Started {
-                pid,
-                command_preview,
-            } => {
+            MountEvent::Started { pid } => {
                 if let Some(active) = &mut self.active_mount {
                     active.pid = pid;
                 }
-                self.push_log("info", format!("[Mount] Connected (PID {pid}): {command_preview}"), false);
+                self.push_log("info", "[Mount] Cloud drive connected", false);
                 Task::none()
             }
             MountEvent::Log(line) => {
@@ -1566,7 +1550,7 @@ impl App {
                 } else if exit_code == Some(0) {
                     "Mount stopped cleanly.".to_string()
                 } else {
-                    format!("Mount stopped unexpectedly (Exit Code {}).", exit_code.unwrap_or(-1))
+                    "Cloud drive disconnected unexpectedly. Check Activity & Logs for details.".to_string()
                 };
                 if !cancelled && exit_code != Some(0) {
                     self.mount_error = Some(msg.clone());
@@ -1604,7 +1588,7 @@ impl App {
                     .is_some_and(|target| now.signed_duration_since(target).num_seconds() > DAILY_GRACE_PERIOD_SECS)
             {
                 job.advance_next_run(now);
-                job.last_status = Some("Skipped (daily window expired)".to_string());
+                job.last_status = Some("Skipped (missed scheduled time)".to_string());
                 skipped_names.push(job.name.clone());
             }
         }
@@ -1612,7 +1596,7 @@ impl App {
             for name in skipped_names {
                 self.push_log(
                     "warn",
-                    format!("[Scheduler] '{name}' skipped because the daily grace window expired."),
+                    format!("[Scheduler] '{name}' was skipped because its scheduled time passed while the app was closed or busy."),
                     false,
                 );
             }
@@ -1763,6 +1747,7 @@ impl App {
                 track_renames: job.track_renames,
             };
             self.schedule_form = Some(form);
+            self.show_confirm_command = false;
             self.confirm_modal = Some(ConfirmModal {
                 bare_remote_warning: is_destructive_bare_root(
                     req.mode,
