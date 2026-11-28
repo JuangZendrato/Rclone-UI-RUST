@@ -4,7 +4,7 @@ use crate::rclone::command::{mode_plain_english_hint, TransferMode};
 use crate::ui::app::{App, Message, RemotePickerTarget, ScheduleForm};
 use crate::ui::theme;
 use chrono::Local;
-use iced::widget::{button, column, container, row, scrollable, text, text_input};
+use iced::widget::{button, checkbox, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Color, Element, Length};
 
 pub fn view(app: &App) -> Element<'_, Message> {
@@ -244,6 +244,19 @@ fn view_form(form_seq: u64, form: &ScheduleForm) -> Element<'_, Message> {
         .spacing(8)
         .align_y(Alignment::Center),
         cadence_row,
+    ]
+    .spacing(8);
+
+    if form.mode == TransferMode::Sync {
+        col = col.push(
+            checkbox("Detect renamed files (--track-renames)", form.track_renames)
+                .on_toggle(Message::ScheduleFormTrackRenames)
+                .size(16)
+                .text_size(12),
+        );
+    }
+
+    col = col.push(
         container(
             text(mode_plain_english_hint(form.mode))
                 .size(12)
@@ -252,8 +265,7 @@ fn view_form(form_seq: u64, form: &ScheduleForm) -> Element<'_, Message> {
         .padding(8)
         .width(Length::Fill)
         .style(theme::subtle_box_style),
-    ]
-    .spacing(8);
+    );
 
     if let Some(err) = &form.error {
         col = col.push(

@@ -71,6 +71,7 @@ pub struct TransferRequest {
     pub destination: String,
     pub mode: TransferMode,
     pub dry_run: bool,
+    pub track_renames: bool,
 }
 
 /// Errors produced when locating rclone or validating a transfer request.
@@ -115,6 +116,9 @@ impl TransferRequest {
             "1s".to_string(),
             "-v".to_string(),
         ];
+        if self.mode == TransferMode::Sync && self.track_renames {
+            args.push("--track-renames".to_string());
+        }
         if self.dry_run {
             args.push("--dry-run".to_string());
         }
@@ -175,6 +179,7 @@ mod tests {
             destination: "goog:Backup/My Docs".to_string(),
             mode: TransferMode::Copy,
             dry_run: false,
+            track_renames: true,
         };
         assert_eq!(
             req.build_args(),
@@ -196,14 +201,17 @@ mod tests {
     }
 
     #[test]
-    fn builds_sync_args_with_dry_run() {
+    fn builds_sync_args_with_dry_run_and_track_renames() {
         let req = TransferRequest {
             source: "/tmp/src".to_string(),
             destination: "goog:dst".to_string(),
             mode: TransferMode::Sync,
             dry_run: true,
+            track_renames: true,
         };
-        assert!(req.build_args().contains(&"--dry-run".to_string()));
+        let args = req.build_args();
+        assert!(args.contains(&"--dry-run".to_string()));
+        assert!(args.contains(&"--track-renames".to_string()));
         assert!(req.mode.is_destructive());
     }
 
@@ -226,6 +234,7 @@ mod tests {
             destination: "goog:test".to_string(),
             mode: TransferMode::Copy,
             dry_run: false,
+            track_renames: false,
         };
         assert!(matches!(empty.validate(), Err(CommandBuildError::EmptySource)));
 
@@ -234,6 +243,7 @@ mod tests {
             destination: "/tmp/a".to_string(),
             mode: TransferMode::Sync,
             dry_run: false,
+            track_renames: false,
         };
         assert!(matches!(
             same.validate(),
@@ -248,6 +258,7 @@ mod tests {
             destination: "--backup".to_string(),
             mode: TransferMode::Sync,
             dry_run: false,
+            track_renames: false,
         };
         assert!(req.validate().is_ok());
         let args = req.build_args();

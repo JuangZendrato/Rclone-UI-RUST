@@ -1,5 +1,6 @@
 //! Main application state, Elm update loop, Top Bar, and daemon/tray lifecycle.
 
+use crate::history::{self, load_history_sync, save_history, LogEntry, RunSummary};
 use crate::rclone::browser::{self, LsEntry};
 use crate::rclone::command::{is_destructive_bare_root, TransferMode, TransferRequest};
 use crate::rclone::log_parser::{ParsedLine, RcloneStats};
@@ -37,15 +38,6 @@ pub enum LogFilter {
     ErrorsOnly,
 }
 
-/// A single timestamped entry in the in-memory log ring buffer.
-#[derive(Debug, Clone)]
-pub struct LogEntry {
-    pub timestamp: String,
-    pub level: String,
-    pub message: String,
-    pub dry_run: bool,
-}
-
 /// Grace period for normal scheduler tick latency on `Daily` jobs (5 minutes).
 const DAILY_GRACE_PERIOD_SECS: i64 = 300;
 
@@ -60,17 +52,6 @@ pub struct ActiveTransfer {
     pub schedule_revision: Option<u64>,
     pub recent_highlights: VecDeque<String>,
     pub cancel_tx: watch::Sender<bool>,
-}
-
-/// Summary of the most recently completed transfer/dry-run shown inline on Transfer.
-#[derive(Debug, Clone)]
-pub struct RunSummary {
-    pub dry_run: bool,
-    pub success: bool,
-    pub cancelled: bool,
-    pub headline: String,
-    pub schedule_name: Option<String>,
-    pub highlights: Vec<String>,
 }
 
 /// Target field for the inline Remote Folder Picker modal.
@@ -131,6 +112,7 @@ pub struct ScheduleForm {
     pub source: String,
     pub destination: String,
     pub mode: TransferMode,
+    pub track_renames: bool,
     pub is_daily: bool,
     pub interval_minutes: String,
     pub daily_hour: String,
@@ -146,6 +128,7 @@ impl Default for ScheduleForm {
             source: String::new(),
             destination: String::new(),
             mode: TransferMode::Copy,
+            track_renames: false,
             is_daily: false,
             interval_minutes: "60".to_string(),
             daily_hour: "22".to_string(),
@@ -166,6 +149,7 @@ pub struct App {
     pub source_input: String,
     pub destination_input: String,
     pub mode: TransferMode,
+    pub track_renames: bool,
     pub show_raw_command: bool,
     pub transfer_error: Option<String>,
     pub confirm_modal: Option<ConfirmModal>,
@@ -199,6 +183,8 @@ pub struct App {
     pub schedule_load_error: Option<String>,
     pub schedule_save_seq: u64,
     pub schedule_saved_seq: u64,
+    pub history_save_seq: u64,
+    pub history_saved_seq: u64,
 
     // Graceful shutdown state
     pub pending_exit: bool,
@@ -216,7 +202,9 @@ pub enum Message {
     // Transfer tab
     SourceChanged(String),
     DestinationChanged(String),
+    SwapPaths,
     ModeSelected(TransferMode),
+    ToggleTrackRenames(bool),
     PickSourceFolder,
     PickDestinationFolder,
     SourceFolderPicked(Option<String>),
@@ -280,12 +268,14 @@ pub enum Message {
     ScheduleFormSource(String),
     ScheduleFormDestination(String),
     ScheduleFormMode(TransferMode),
+    ScheduleFormTrackRenames(bool),
     ScheduleFormKind(bool),
     ScheduleFormInterval(String),
     ScheduleFormHour(String),
     ScheduleFormMinute(String),
     SaveScheduleForm,
     SchedulesSaved(u64, Result<(), String>),
+    HistorySaved(u64, Result<(), String>),
 }
 
 impl App {
@@ -298,7 +288,7 @@ impl App {
         };
 
         let home_dir = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
-        let mut logs = VecDeque::with_capacity(MAX_LOG_ENTRIES);
+        let (mut logs, last_run_summary) = load_history_sync();
         if let Some(warn) = tray_warn {
             logs.push_back(LogEntry {
                 timestamp: now_hms(),
@@ -321,13 +311,14 @@ impl App {
             source_input: String::new(),
             destination_input: String::new(),
             mode: TransferMode::Copy,
+            track_renames: false,
             show_raw_command: false,
             transfer_error: None,
             confirm_modal: None,
             remote_picker: None,
             remote_picker_request_id: 0,
             active_transfer: None,
-            last_run_summary: None,
+            last_run_summary,
             logs,
             log_filter: LogFilter::All,
             last_status_banner: None,
@@ -348,6 +339,8 @@ impl App {
             schedule_load_error,
             schedule_save_seq: 0,
             schedule_saved_seq: 0,
+            history_save_seq: 0,
+            history_saved_seq: 0,
             pending_exit: false,
         };
 
@@ -418,7 +411,8 @@ impl App {
                 }
                 let has_enabled_schedules = self.schedules.iter().any(|s| s.enabled);
                 let has_active = self.active_transfer.is_some();
-                let has_pending_save = self.schedule_saved_seq < self.schedule_save_seq;
+                let has_pending_save = self.schedule_saved_seq < self.schedule_save_seq
+                    || self.history_saved_seq < self.history_save_seq;
                 if self._tray.is_some() && (has_enabled_schedules || has_active) {
                     self.main_window = None;
                     window::close(id)
@@ -446,7 +440,8 @@ impl App {
             }
             Message::TrayEvent(TrayAction::Quit) => {
                 let has_active = self.active_transfer.is_some();
-                let has_pending_save = self.schedule_saved_seq < self.schedule_save_seq;
+                let has_pending_save = self.schedule_saved_seq < self.schedule_save_seq
+                    || self.history_saved_seq < self.history_save_seq;
                 if has_active || has_pending_save {
                     self.pending_exit = true;
                     if has_active {
@@ -476,8 +471,17 @@ impl App {
                 self.transfer_error = None;
                 Task::none()
             }
+            Message::SwapPaths => {
+                std::mem::swap(&mut self.source_input, &mut self.destination_input);
+                self.transfer_error = None;
+                Task::none()
+            }
             Message::ModeSelected(m) => {
                 self.mode = m;
+                Task::none()
+            }
+            Message::ToggleTrackRenames(enabled) => {
+                self.track_renames = enabled;
                 Task::none()
             }
             Message::PickSourceFolder => Task::perform(pick_folder_async(), Message::SourceFolderPicked),
@@ -504,6 +508,7 @@ impl App {
                     destination: self.destination_input.clone(),
                     mode: self.mode,
                     dry_run: true,
+                    track_renames: self.track_renames,
                 };
                 self.start_transfer(req, None)
             }
@@ -519,6 +524,7 @@ impl App {
                     destination: self.destination_input.clone(),
                     mode: self.mode,
                     dry_run: false,
+                    track_renames: self.track_renames,
                 };
                 if let Err(err) = req.validate() {
                     self.transfer_error = Some(err.to_string());
@@ -548,7 +554,7 @@ impl App {
             }
             Message::DismissRunSummary => {
                 self.last_run_summary = None;
-                Task::none()
+                self.save_history_task()
             }
             Message::ConfirmModalProceed => {
                 if let Some(modal) = self.confirm_modal.take() {
@@ -842,7 +848,7 @@ impl App {
             }
             Message::ClearLogs => {
                 self.logs.clear();
-                Task::none()
+                self.save_history_task()
             }
 
             // Scheduler tab
@@ -869,6 +875,7 @@ impl App {
                         destination: job.destination,
                         mode: job.mode,
                         dry_run: false,
+                        track_renames: job.track_renames,
                     };
                     if let Err(err) = req.validate() {
                         self.scheduler_status = Some(err.to_string());
@@ -903,6 +910,7 @@ impl App {
                     source: self.source_input.clone(),
                     destination: self.destination_input.clone(),
                     mode: self.mode,
+                    track_renames: self.track_renames,
                     ..ScheduleForm::default()
                 });
                 Task::none()
@@ -924,6 +932,7 @@ impl App {
                         source: job.source.clone(),
                         destination: job.destination.clone(),
                         mode: job.mode,
+                        track_renames: job.track_renames,
                         is_daily,
                         interval_minutes,
                         daily_hour,
@@ -992,6 +1001,12 @@ impl App {
                 }
                 Task::none()
             }
+            Message::ScheduleFormTrackRenames(enabled) => {
+                if let Some(f) = &mut self.schedule_form {
+                    f.track_renames = enabled;
+                }
+                Task::none()
+            }
             Message::ScheduleFormKind(daily) => {
                 if let Some(f) = &mut self.schedule_form {
                     f.is_daily = daily;
@@ -1025,6 +1040,21 @@ impl App {
                 if self.pending_exit
                     && self.active_transfer.is_none()
                     && self.schedule_saved_seq >= self.schedule_save_seq
+                    && self.history_saved_seq >= self.history_save_seq
+                {
+                    return iced::exit();
+                }
+                Task::none()
+            }
+            Message::HistorySaved(seq, res) => {
+                self.history_saved_seq = self.history_saved_seq.max(seq);
+                if let Err(err) = res {
+                    self.push_log("warn", format!("Failed to save history: {err}"), false);
+                }
+                if self.pending_exit
+                    && self.active_transfer.is_none()
+                    && self.schedule_saved_seq >= self.schedule_save_seq
+                    && self.history_saved_seq >= self.history_save_seq
                 {
                     return iced::exit();
                 }
@@ -1282,50 +1312,67 @@ impl App {
                     success,
                     cancelled,
                     headline: summary.clone(),
-                    schedule_name,
+                    schedule_name: schedule_name.clone(),
                     highlights: finished
                         .as_ref()
                         .map(|f| f.recent_highlights.iter().cloned().collect())
                         .unwrap_or_default(),
                 });
 
-                let mut follow_up = Task::none();
+                let mut tasks = vec![self.save_history_task()];
                 if let Some(sched_id) = finished.as_ref().and_then(|f| f.schedule_id) {
                     let expected_rev = finished.as_ref().and_then(|f| f.schedule_revision);
                     let now = Utc::now();
                     if let Some(job) = self.schedules.iter_mut().find(|j| j.id == sched_id) {
                         job.last_run = Some(now);
-                        job.last_status = Some(summary);
+                        job.last_status = Some(summary.clone());
                         if expected_rev == Some(job.revision) {
                             job.advance_next_run(now);
                         }
                     }
-                    follow_up = self.save_schedules_task();
+                    tasks.push(self.save_schedules_task());
                 }
-                if self.pending_exit && self.schedule_saved_seq >= self.schedule_save_seq {
-                    return Task::batch([follow_up, iced::exit()]);
+
+                // Send a native KDE Plasma notification for real transfers, scheduled runs, or when in tray.
+                if !dry_run || finished.as_ref().and_then(|f| f.schedule_id).is_some() || self.main_window.is_none() {
+                    let title = if let Some(name) = &schedule_name {
+                        format!("Schedule '{name}'")
+                    } else if dry_run {
+                        "Rclone Dry-Run".to_string()
+                    } else {
+                        "Rclone Transfer".to_string()
+                    };
+                    history::send_desktop_notification(title, summary);
                 }
-                follow_up
+
+                if self.pending_exit
+                    && self.schedule_saved_seq >= self.schedule_save_seq
+                    && self.history_saved_seq >= self.history_save_seq
+                {
+                    tasks.push(iced::exit());
+                }
+                Task::batch(tasks)
             }
             RunnerEvent::FailedToStart(err) => {
                 let failed = self.active_transfer.take();
                 self.transfer_error = Some(err.clone());
                 self.last_status_banner = Some(format!("IDLE — Failed to start: {err}"));
                 self.push_log("error", &err, dry_run);
+                let schedule_name = failed
+                    .as_ref()
+                    .and_then(|f| f.schedule_id)
+                    .and_then(|sid| self.schedules.iter().find(|j| j.id == sid))
+                    .map(|j| j.name.clone());
                 self.last_run_summary = Some(RunSummary {
                     dry_run,
                     success: false,
                     cancelled: false,
                     headline: format!("Failed to start: {err}"),
-                    schedule_name: failed
-                        .as_ref()
-                        .and_then(|f| f.schedule_id)
-                        .and_then(|sid| self.schedules.iter().find(|j| j.id == sid))
-                        .map(|j| j.name.clone()),
+                    schedule_name: schedule_name.clone(),
                     highlights: Vec::new(),
                 });
 
-                let mut follow_up = Task::none();
+                let mut tasks = vec![self.save_history_task()];
                 if let Some(sched_id) = failed.as_ref().and_then(|f| f.schedule_id) {
                     let expected_rev = failed.as_ref().and_then(|f| f.schedule_revision);
                     let now = Utc::now();
@@ -1336,12 +1383,23 @@ impl App {
                             job.advance_next_run(now);
                         }
                     }
-                    follow_up = self.save_schedules_task();
+                    tasks.push(self.save_schedules_task());
                 }
-                if self.pending_exit && self.schedule_saved_seq >= self.schedule_save_seq {
-                    return Task::batch([follow_up, iced::exit()]);
+
+                if schedule_name.is_some() || self.main_window.is_none() {
+                    let title = schedule_name
+                        .map(|n| format!("Schedule '{n}' Failed"))
+                        .unwrap_or_else(|| "Rclone Transfer Failed".to_string());
+                    history::send_desktop_notification(title, err);
                 }
-                follow_up
+
+                if self.pending_exit
+                    && self.schedule_saved_seq >= self.schedule_save_seq
+                    && self.history_saved_seq >= self.history_save_seq
+                {
+                    tasks.push(iced::exit());
+                }
+                Task::batch(tasks)
             }
         }
     }
@@ -1406,6 +1464,7 @@ impl App {
             destination: job.destination.clone(),
             mode: job.mode,
             dry_run: false,
+            track_renames: job.track_renames,
         };
         let id = job.id;
         self.push_log("info", format!("[Scheduler] Running schedule '{job_name}'"), false);
@@ -1480,6 +1539,7 @@ impl App {
             updated.source = form.source.clone();
             updated.destination = form.destination.clone();
             updated.mode = form.mode;
+            updated.track_renames = form.track_renames;
             updated.schedule = schedule_kind;
             updated.bump_revision();
             updated.advance_next_run(now);
@@ -1493,7 +1553,10 @@ impl App {
                 schedule_kind,
                 now,
             ) {
-                Ok(job) => (job, false),
+                Ok(mut job) => {
+                    job.track_renames = form.track_renames;
+                    (job, false)
+                }
                 Err(err) => {
                     form.error = Some(err);
                     self.schedule_form = Some(form);
@@ -1509,6 +1572,7 @@ impl App {
                 destination: job.destination.clone(),
                 mode: job.mode,
                 dry_run: false,
+                track_renames: job.track_renames,
             };
             self.schedule_form = Some(form);
             self.confirm_modal = Some(ConfirmModal {
@@ -1543,6 +1607,16 @@ impl App {
         let jobs = self.schedules.clone();
         Task::perform(save_schedules(seq, jobs), move |res| {
             Message::SchedulesSaved(seq, res)
+        })
+    }
+
+    fn save_history_task(&mut self) -> Task<Message> {
+        self.history_save_seq += 1;
+        let seq = self.history_save_seq;
+        let logs: Vec<LogEntry> = self.logs.iter().cloned().collect();
+        let summary = self.last_run_summary.clone();
+        Task::perform(save_history(seq, logs, summary), move |res| {
+            Message::HistorySaved(seq, res)
         })
     }
 

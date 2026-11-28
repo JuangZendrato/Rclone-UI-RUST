@@ -33,6 +33,8 @@ pub struct ScheduledJob {
     pub source: String,
     pub destination: String,
     pub mode: TransferMode,
+    #[serde(default)]
+    pub track_renames: bool,
     pub schedule: ScheduleKind,
     pub enabled: bool,
     pub last_run: Option<DateTime<Utc>>,
@@ -60,6 +62,7 @@ impl ScheduledJob {
             source,
             destination,
             mode,
+            track_renames: false,
             schedule,
             enabled: true,
             last_run: None,

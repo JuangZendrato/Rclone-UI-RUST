@@ -9,7 +9,7 @@ use crate::ui::app::{
 };
 use crate::ui::theme;
 use iced::widget::{
-    button, column, container, progress_bar, row, rule, scrollable, text, text_input,
+    button, checkbox, column, container, progress_bar, row, rule, scrollable, text, text_input,
 };
 use iced::{Alignment, Color, Element, Length};
 
@@ -80,10 +80,22 @@ pub fn view(app: &App) -> Element<'_, Message> {
         destination: app.destination_input.clone(),
         mode: app.mode,
         dry_run: false,
+        track_renames: app.track_renames,
     };
     let is_valid = preview_req.validate().is_ok();
     let is_busy = app.active_transfer.is_some();
     let can_start = is_valid && !is_busy;
+    let can_swap = !is_busy
+        && (!app.source_input.trim().is_empty() || !app.destination_input.trim().is_empty());
+
+    let swap_row = row![
+        iced::widget::Space::with_width(118),
+        button(text("Swap Source <-> Destination").size(12))
+            .on_press_maybe(can_swap.then_some(Message::SwapPaths))
+            .style(theme::button_secondary)
+            .padding([5, 12]),
+    ]
+    .align_y(Alignment::Center);
 
     let toggle_label = if app.show_raw_command {
         "Hide Command"
@@ -148,12 +160,31 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let mut content = column![
         text("Transfer & Sync").size(20),
         source_row,
+        swap_row,
         dest_row,
         mode_row,
-        summary_box,
-        action_row,
     ]
-    .spacing(14);
+    .spacing(12);
+
+    if app.mode == TransferMode::Sync {
+        content = content.push(
+            row![
+                iced::widget::Space::with_width(118),
+                column![
+                    checkbox("Detect renamed files (--track-renames)", app.track_renames)
+                        .on_toggle(Message::ToggleTrackRenames)
+                        .size(16)
+                        .text_size(13),
+                    text("Renames moved or renamed files on the cloud instead of re-uploading them.")
+                        .size(12)
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(3),
+            ],
+        );
+    }
+
+    content = content.push(summary_box).push(action_row);
 
     if let Some(err) = &app.transfer_error {
         content = content.push(
@@ -238,7 +269,7 @@ fn view_inline_progress(active: &crate::ui::app::ActiveTransfer) -> Element<'_, 
         .into()
 }
 
-fn view_inline_summary(summary: &crate::ui::app::RunSummary) -> Element<'_, Message> {
+fn view_inline_summary(summary: &crate::history::RunSummary) -> Element<'_, Message> {
     let title_color = if summary.success {
         theme::ACCENT_SUCCESS
     } else if summary.cancelled {

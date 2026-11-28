@@ -1,5 +1,6 @@
 //! Entry point for Rclone UI RUST (`iced::daemon`).
 
+mod history;
 mod rclone;
 mod scheduler;
 mod tray;

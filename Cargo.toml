@@ -20,3 +20,4 @@ uuid = { version = "1", features = ["v4", "serde"] }
 which = "7"
 thiserror = "2"
 libc = "0.2"
+notify-rust = "4"
