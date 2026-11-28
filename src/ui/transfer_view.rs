@@ -1,23 +1,27 @@
-//! Tab 1: Minimalist Sync view, inline live progress/summary,
-//! plain-English confirmation modal, and inline Cloud Remote Folder Picker modal.
+//! Unified BiSync & Schedules tab: two-way sync form, inline progress/summary,
+//! saved BiSync schedules list, Confirm BiSync modal, and Cloud Remote Folder Picker.
 
 use crate::history::RunSummary;
 use crate::rclone::browser;
-use crate::rclone::command::{mode_plain_english_hint, TransferRequest};
+use crate::rclone::command::{mode_plain_english_hint, TransferMode, TransferRequest};
 use crate::ui::app::{
-    format_bytes, format_eta, ActiveTransfer, App, ConfirmAction, ConfirmModal, Message,
-    RemotePickerModal, RemotePickerTarget, Tab,
+    format_bytes, format_eta, ActiveTransfer, App, ConfirmModal, Message, RemotePickerModal,
+    RemotePickerTarget, Tab,
 };
 use crate::ui::theme;
+use chrono::Local;
 use iced::widget::{
     button, checkbox, column, container, progress_bar, row, rule, scrollable, text, text_input,
 };
 use iced::{Alignment, Color, Element, Length};
 
 pub fn view(app: &App) -> Element<'_, Message> {
+    let form = &app.bisync_form;
+    let is_editing = form.editing_id.is_some();
+
     let source_row = row![
-        text("Source:").width(120).size(14),
-        text_input("e.g. /home/user/Documents or gdrive:Backup", &app.source_input)
+        text("Folder 1:").width(120).size(14),
+        text_input("e.g. /home/user/Documents or gdrive:Backup", &form.source)
             .on_input(Message::SourceChanged)
             .padding(8)
             .width(Length::Fill),
@@ -40,8 +44,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .align_y(Alignment::Center);
 
     let dest_row = row![
-        text("Destination:").width(120).size(14),
-        text_input("e.g. gdrive:Backup/Documents", &app.destination_input)
+        text("Folder 2:").width(120).size(14),
+        text_input("e.g. gdrive:Backup/Documents", &form.destination)
             .on_input(Message::DestinationChanged)
             .padding(8)
             .width(Length::Fill),
@@ -57,35 +61,124 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .on_press(Message::OpenRemotePicker(RemotePickerTarget::TransferDest))
                 .style(theme::button_secondary)
                 .padding([8, 12]),
-            "Choose or create a destination folder on your cloud storage.",
+            "Choose or create a folder on your cloud storage.",
         ),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
 
+    let name_row = row![
+        text("Name:").width(120).size(14),
+        text_input("Optional (auto-named from folders if blank)", &form.name)
+            .on_input(Message::FormNameChanged)
+            .padding(8)
+            .width(Length::Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let cadence_row: Element<'_, Message> = if form.is_daily {
+        row![
+            text("Schedule:").width(120).size(14),
+            theme::with_tooltip(
+                button(text("Interval").size(12))
+                    .on_press(Message::FormKindChanged(false))
+                    .style(theme::button_secondary)
+                    .padding([6, 10]),
+                "Repeat automatically every N minutes while the app is open.",
+            ),
+            theme::with_tooltip(
+                button(text("Daily").size(12))
+                    .on_press(Message::FormKindChanged(true))
+                    .style(theme::button_primary)
+                    .padding([6, 10]),
+                "Run once per day at a chosen local time.",
+            ),
+            text("at").size(13).color(theme::TEXT_MUTED),
+            text_input("22", &form.daily_hour)
+                .on_input(Message::FormHourChanged)
+                .width(48)
+                .padding(6),
+            text(":").size(14),
+            text_input("00", &form.daily_minute)
+                .on_input(Message::FormMinuteChanged)
+                .width(48)
+                .padding(6),
+            text("(24-hour local time)").size(12).color(theme::TEXT_MUTED),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        row![
+            text("Schedule:").width(120).size(14),
+            theme::with_tooltip(
+                button(text("Interval").size(12))
+                    .on_press(Message::FormKindChanged(false))
+                    .style(theme::button_primary)
+                    .padding([6, 10]),
+                "Repeat automatically every N minutes while the app is open.",
+            ),
+            theme::with_tooltip(
+                button(text("Daily").size(12))
+                    .on_press(Message::FormKindChanged(true))
+                    .style(theme::button_secondary)
+                    .padding([6, 10]),
+                "Run once per day at a chosen local time.",
+            ),
+            text("Every").size(13).color(theme::TEXT_MUTED),
+            text_input("60", &form.interval_minutes)
+                .on_input(Message::FormIntervalChanged)
+                .width(72)
+                .padding(6),
+            text("minutes").size(13).color(theme::TEXT_MUTED),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    };
+
+    let options_row = row![
+        iced::widget::Space::with_width(128),
+        column![
+            theme::with_tooltip(
+                checkbox("Keep newer file if both sides changed", form.resolve_newer_conflict)
+                    .on_toggle(Message::ToggleResolveNewer)
+                    .size(16)
+                    .text_size(13),
+                "If a file is edited on both sides, the newer version is kept and replaces the older one cleanly.",
+            ),
+            theme::with_tooltip(
+                checkbox("Detect renamed or moved files", form.track_renames)
+                    .on_toggle(Message::ToggleTrackRenames)
+                    .size(16)
+                    .text_size(13),
+                "Renames or moves matching files in the cloud instead of deleting and re-uploading them.",
+            ),
+        ]
+        .spacing(6),
+    ];
+
+    let needs_resync = form
+        .editing_id
+        .and_then(|id| app.schedules.iter().find(|j| j.id == id))
+        .is_none_or(|j| {
+            j.needs_resync || j.source != form.source || j.destination != form.destination
+        });
+
     let preview_req = TransferRequest {
-        source: app.source_input.clone(),
-        destination: app.destination_input.clone(),
-        mode: app.mode,
+        source: form.source.clone(),
+        destination: form.destination.clone(),
+        mode: TransferMode::BiSync,
         dry_run: false,
-        track_renames: app.track_renames,
+        track_renames: form.track_renames,
+        resync: needs_resync,
+        resolve_newer_conflict: form.resolve_newer_conflict,
     };
     let is_valid = preview_req.validate().is_ok();
     let is_busy = app.active_transfer.is_some();
     let can_start = is_valid && !is_busy;
-    let can_swap = !is_busy
-        && (!app.source_input.trim().is_empty() || !app.destination_input.trim().is_empty());
-
-    let rename_row = row![
-        iced::widget::Space::with_width(128),
-        theme::with_tooltip(
-            checkbox("Detect renamed or moved files", app.track_renames)
-                .on_toggle(Message::ToggleTrackRenames)
-                .size(16)
-                .text_size(13),
-            "Renames or moves matching files in the cloud instead of deleting and re-uploading them.",
-        ),
-    ];
+    let can_swap = !is_busy && (!form.source.trim().is_empty() || !form.destination.trim().is_empty());
 
     let toggle_label = if app.show_raw_command {
         "Hide Command"
@@ -94,7 +187,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     };
     let mut summary_col = column![
         row![
-            text(mode_plain_english_hint(app.mode))
+            text(mode_plain_english_hint(TransferMode::BiSync))
                 .size(13)
                 .color(theme::TEXT_MUTED)
                 .width(Length::Fill),
@@ -130,46 +223,88 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .on_press_maybe(can_start.then_some(Message::RequestDryRun))
             .style(theme::button_secondary)
             .padding([10, 18]),
-        "Preview which files will be copied, renamed, or deleted without making any changes.",
+        "Preview which files will be synced without saving a schedule or modifying any files.",
     );
 
+    let run_label = if is_editing { "Save & Run" } else { "Run & Save" };
     let run_btn = theme::with_tooltip(
-        button(text("Run Now").size(14))
-            .on_press_maybe(can_start.then_some(Message::RequestRun))
+        button(text(run_label).size(14))
+            .on_press_maybe(can_start.then_some(Message::RequestRunAndSave))
             .style(theme::button_primary)
             .padding([10, 18]),
-        "Start syncing files. You will be asked to confirm before any changes are made.",
+        "Save this BiSync pair as an active schedule and start syncing now.",
     );
 
     let swap_btn = theme::with_tooltip(
-        button(text("Swap Source & Destination").size(13))
+        button(text("Swap Folders").size(13))
             .on_press_maybe(can_swap.then_some(Message::SwapPaths))
             .style(theme::button_secondary)
             .padding([10, 14]),
-        "Swap the Source and Destination folders.",
+        "Swap Folder 1 and Folder 2.",
     );
 
-    let mut action_row = row![dry_run_btn, run_btn, swap_btn]
-        .spacing(10)
-        .align_y(Alignment::Center);
+    let mut action_row = row![dry_run_btn, run_btn].spacing(10).align_y(Alignment::Center);
+    if is_editing {
+        action_row = action_row
+            .push(
+                theme::with_tooltip(
+                    button(text("Save Only").size(13))
+                        .on_press_maybe(is_valid.then_some(Message::SaveProfileOnly))
+                        .style(theme::button_secondary)
+                        .padding([10, 14]),
+                    "Save your edits without running BiSync immediately.",
+                ),
+            )
+            .push(
+                button(text("Cancel Edit").size(13))
+                    .on_press(Message::CancelEditProfile)
+                    .style(theme::button_secondary)
+                    .padding([10, 14]),
+            );
+    }
+    action_row = action_row.push(swap_btn);
     if !is_valid {
         action_row = action_row.push(
-            text("Select both a Source and a Destination to continue.")
+            text("Select both Folder 1 and Folder 2 to continue.")
                 .size(12)
                 .color(theme::TEXT_MUTED),
         );
     }
 
-    let form_card = container(
-        column![source_row, dest_row, rename_row, summary_box, action_row].spacing(12),
-    )
-    .padding(16)
-    .width(Length::Fill)
-    .style(theme::card_style);
+    let form_title = if is_editing {
+        "Edit BiSync Schedule"
+    } else {
+        "Two-Way BiSync"
+    };
 
-    let mut content = column![text("Sync Folders").size(20), form_card].spacing(14);
+    let mut form_col = column![
+        source_row,
+        dest_row,
+        name_row,
+        cadence_row,
+        options_row,
+        summary_box,
+        action_row,
+    ]
+    .spacing(12);
 
-    if let Some(err) = &app.transfer_error {
+    if let Some(err) = &form.error {
+        form_col = form_col.push(
+            container(text(err).size(13))
+                .padding(10)
+                .width(Length::Fill)
+                .style(theme::error_box_style),
+        );
+    }
+
+    let form_card = container(form_col)
+        .padding(16)
+        .width(Length::Fill)
+        .style(theme::card_style);
+
+    let mut content = column![text(form_title).size(20), form_card].spacing(14);
+
+    if let Some(err) = app.transfer_error.as_ref().or(app.scheduler_status.as_ref()) {
         content = content.push(
             container(text(err).size(13))
                 .padding(10)
@@ -184,10 +319,125 @@ pub fn view(app: &App) -> Element<'_, Message> {
         content = content.push(view_inline_summary(summary));
     }
 
+    content = content.push(view_saved_schedules(app));
+
     scrollable(container(content).padding([4, 16]).width(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+fn view_saved_schedules(app: &App) -> Element<'_, Message> {
+    let mut section = column![
+        text("Saved BiSync Schedules").size(17),
+        text("Saved pairs sync automatically while the app is running (including in the system tray).")
+            .size(12)
+            .color(theme::TEXT_MUTED),
+    ]
+    .spacing(8);
+
+    if app.schedules.is_empty() {
+        section = section.push(
+            container(
+                text("No saved BiSync pairs yet. Choose Folder 1 and Folder 2 above and click 'Run & Save'.")
+                    .size(13)
+                    .color(theme::TEXT_MUTED),
+            )
+            .padding(14)
+            .width(Length::Fill)
+            .style(theme::subtle_box_style),
+        );
+    } else {
+        for job in &app.schedules {
+            let next_str = job
+                .next_run
+                .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let last_str = job.last_status.as_deref().unwrap_or("Never run");
+            let state_label = if job.enabled { "Active" } else { "Paused" };
+            let state_color = if job.enabled {
+                theme::ACCENT_SUCCESS
+            } else {
+                theme::TEXT_MUTED
+            };
+
+            let card = container(
+                column![
+                    row![
+                        text(&job.name).size(15),
+                        container(text(state_label).size(11).color(state_color))
+                            .padding([2, 8])
+                            .style(theme::badge_style),
+                        iced::widget::horizontal_space(),
+                        text(job.schedule.label()).size(12).color(theme::ACCENT_PRIMARY),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    text(format!("{}  <->  {}", job.source, job.destination))
+                        .size(12)
+                        .font(iced::Font::MONOSPACE)
+                        .color(theme::TEXT_MUTED),
+                    text(format!("Next run: {next_str}  |  Last: {last_str}"))
+                        .size(12)
+                        .color(theme::TEXT_MUTED),
+                    row![
+                        theme::with_tooltip(
+                            button(text("Test Run").size(12))
+                                .on_press_maybe(
+                                    app.active_transfer
+                                        .is_none()
+                                        .then_some(Message::TestRunSchedule(job.id))
+                                )
+                                .style(theme::button_secondary)
+                                .padding([5, 10]),
+                            "Preview changes for this pair without modifying any files.",
+                        ),
+                        theme::with_tooltip(
+                            button(text("Run Now").size(12))
+                                .on_press_maybe(
+                                    app.active_transfer
+                                        .is_none()
+                                        .then_some(Message::RunScheduleNow(job.id))
+                                )
+                                .style(theme::button_primary)
+                                .padding([5, 10]),
+                            "Run two-way BiSync for this pair immediately.",
+                        ),
+                        theme::with_tooltip(
+                            button(text(if job.enabled { "Pause" } else { "Enable" }).size(12))
+                                .on_press(Message::ToggleSchedule(job.id))
+                                .style(theme::button_secondary)
+                                .padding([5, 10]),
+                            "Pause or resume automatic runs for this schedule.",
+                        ),
+                        theme::with_tooltip(
+                            button(text("Edit").size(12))
+                                .on_press(Message::EditSchedule(job.id))
+                                .style(theme::button_secondary)
+                                .padding([5, 10]),
+                            "Load this pair into the form above to change folders or schedule.",
+                        ),
+                        theme::with_tooltip(
+                            button(text("Delete").size(12))
+                                .on_press(Message::DeleteSchedule(job.id))
+                                .style(theme::button_danger)
+                                .padding([5, 10]),
+                            "Remove this saved BiSync schedule.",
+                        ),
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(6),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(theme::card_style);
+
+            section = section.push(card);
+        }
+    }
+
+    section.into()
 }
 
 fn view_inline_progress(active: &ActiveTransfer) -> Element<'_, Message> {
@@ -200,7 +450,7 @@ fn view_inline_progress(active: &ActiveTransfer) -> Element<'_, Message> {
     let heading = if active.dry_run {
         "Running Test Preview (no files will be modified)..."
     } else {
-        "Syncing files..."
+        "BiSyncing files..."
     };
 
     let mut box_col = column![
@@ -323,26 +573,21 @@ fn view_inline_summary(summary: &RunSummary) -> Element<'_, Message> {
 }
 
 pub fn view_confirm_modal(modal: &ConfirmModal, show_command: bool) -> Element<'_, Message> {
-    let (title, proceed_label) = match &modal.action {
-        ConfirmAction::StartTransfer { .. } => ("Confirm Sync", "Yes, Start Sync"),
-        ConfirmAction::SaveSchedule { .. } => ("Confirm Scheduled Sync", "Save Schedule"),
-    };
-
     let mut card = column![
-        text(title).size(20),
-        text("Sync will make Destination match Source and delete extra files in Destination that are not in Source.")
+        text("Confirm BiSync").size(20),
+        text("Two-way BiSync will keep Folder 1 and Folder 2 identical. New, updated, and deleted files will be mirrored in both directions.")
             .size(14),
         container(
             column![
                 row![
-                    text("Source:").width(100).size(13).color(theme::TEXT_MUTED),
+                    text("Folder 1:").width(100).size(13).color(theme::TEXT_MUTED),
                     text(&modal.request.source)
                         .size(13)
                         .font(iced::Font::MONOSPACE),
                 ]
                 .spacing(8),
                 row![
-                    text("Destination:").width(100).size(13).color(theme::TEXT_MUTED),
+                    text("Folder 2:").width(100).size(13).color(theme::TEXT_MUTED),
                     text(&modal.request.destination)
                         .size(13)
                         .font(iced::Font::MONOSPACE),
@@ -360,7 +605,7 @@ pub fn view_confirm_modal(modal: &ConfirmModal, show_command: bool) -> Element<'
     if modal.bare_remote_warning {
         card = card.push(
             container(
-                text("Warning: You selected the top-level root of your cloud drive (e.g. 'gdrive:'). Syncing here may delete existing files across your entire cloud drive.")
+                text("Warning: You selected the top-level root of your cloud drive (e.g. 'gdrive:'). BiSyncing here may modify or delete files across your entire cloud drive.")
                     .size(13),
             )
             .padding(12)
@@ -397,7 +642,7 @@ pub fn view_confirm_modal(modal: &ConfirmModal, show_command: bool) -> Element<'
                 .on_press(Message::ConfirmModalCancel)
                 .style(theme::button_secondary)
                 .padding([10, 18]),
-            button(text(proceed_label).size(14))
+            button(text("Yes, Start BiSync").size(14))
                 .on_press(Message::ConfirmModalProceed)
                 .style(theme::button_danger)
                 .padding([10, 18]),
@@ -517,7 +762,7 @@ pub fn view_remote_picker_modal<'a>(
 
     let subfolder_row = row![
         text("New subfolder (optional):").size(13),
-        text_input("Optional: type a new folder name to create during sync", &picker.new_subfolder_name)
+        text_input("Optional: type a new folder name to create during BiSync", &picker.new_subfolder_name)
             .on_input(Message::RemotePickerNewFolderChanged)
             .padding(7)
             .width(Length::Fill),

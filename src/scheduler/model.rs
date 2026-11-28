@@ -25,7 +25,11 @@ impl ScheduleKind {
     }
 }
 
-/// Persisted scheduled transfer task.
+fn default_true() -> bool {
+    true
+}
+
+/// Persisted scheduled BiSync profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledJob {
     pub id: Uuid,
@@ -35,6 +39,10 @@ pub struct ScheduledJob {
     pub mode: TransferMode,
     #[serde(default)]
     pub track_renames: bool,
+    #[serde(default = "default_true")]
+    pub resolve_newer_conflict: bool,
+    #[serde(default = "default_true")]
+    pub needs_resync: bool,
     pub schedule: ScheduleKind,
     pub enabled: bool,
     pub last_run: Option<DateTime<Utc>>,
@@ -63,6 +71,8 @@ impl ScheduledJob {
             destination,
             mode,
             track_renames: false,
+            resolve_newer_conflict: true,
+            needs_resync: true,
             schedule,
             enabled: true,
             last_run: None,
@@ -250,14 +260,16 @@ mod tests {
             "Backup Harian".to_string(),
             "/home/user/Docs".to_string(),
             "goog:Docs".to_string(),
-            TransferMode::Sync,
+            TransferMode::BiSync,
             ScheduleKind::Interval { minutes: 30 },
             now,
         );
         let json = serde_json::to_string(&job).expect("serialize job");
         let parsed: ScheduledJob = serde_json::from_str(&json).expect("deserialize job");
         assert_eq!(parsed.name, "Backup Harian");
-        assert_eq!(parsed.mode, TransferMode::Sync);
+        assert_eq!(parsed.mode, TransferMode::BiSync);
+        assert!(parsed.needs_resync);
+        assert!(parsed.resolve_newer_conflict);
         assert!(parsed.next_run.is_some());
     }
 

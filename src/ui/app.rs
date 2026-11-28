@@ -10,7 +10,7 @@ use crate::scheduler::model::{
     load_schedules_sync, save_schedules, try_compute_next_run, ScheduleKind, ScheduledJob,
 };
 use crate::tray::{self, TrayAction, TrayHandle};
-use crate::ui::{browser_view, monitor_view, mount_view, scheduler_view, theme, transfer_view};
+use crate::ui::{browser_view, monitor_view, mount_view, theme, transfer_view};
 use chrono::{DateTime, Local, Utc};
 use iced::widget::{button, column, container, row, rule, text};
 use iced::{window, Alignment, Background, Border, Color, Element, Length, Subscription, Task, Theme};
@@ -29,7 +29,6 @@ pub enum Tab {
     Mount,
     Browser,
     Monitor,
-    Scheduler,
 }
 
 /// Filter for the Monitor & Log viewer.
@@ -71,8 +70,6 @@ pub enum RemotePickerTarget {
     TransferSource,
     TransferDest,
     MountRemote,
-    ScheduleSource(u64),
-    ScheduleDest(u64),
 }
 
 /// Inline modal state for picking a Cloud Remote folder (reusing `App.remotes` and `App.browser_cache`).
@@ -95,20 +92,17 @@ pub enum BrowserLoadState {
     Error(String),
 }
 
-/// Action to execute when the user confirms a destructive `Sync`/`Move` modal.
+/// Action to execute when the user confirms the BiSync modal.
 #[derive(Debug, Clone)]
 pub enum ConfirmAction {
     StartTransfer {
         request: TransferRequest,
         schedule_id: Option<Uuid>,
-    },
-    SaveSchedule {
-        job: ScheduledJob,
-        is_edit: bool,
+        save_profile: Option<ScheduledJob>,
     },
 }
 
-/// Confirmation modal state for destructive modes (`Sync` / `Move`).
+/// Confirmation modal state for two-way BiSync.
 #[derive(Debug, Clone)]
 pub struct ConfirmModal {
     pub request: TransferRequest,
@@ -116,15 +110,15 @@ pub struct ConfirmModal {
     pub action: ConfirmAction,
 }
 
-/// Form state for creating or editing a scheduled job.
+/// Unified form state on the BiSync tab (creates a new scheduled BiSync or edits an existing one).
 #[derive(Debug, Clone)]
-pub struct ScheduleForm {
+pub struct BiSyncForm {
     pub editing_id: Option<Uuid>,
     pub name: String,
     pub source: String,
     pub destination: String,
-    pub mode: TransferMode,
     pub track_renames: bool,
+    pub resolve_newer_conflict: bool,
     pub is_daily: bool,
     pub interval_minutes: String,
     pub daily_hour: String,
@@ -132,15 +126,15 @@ pub struct ScheduleForm {
     pub error: Option<String>,
 }
 
-impl Default for ScheduleForm {
+impl Default for BiSyncForm {
     fn default() -> Self {
         Self {
             editing_id: None,
             name: String::new(),
             source: String::new(),
             destination: String::new(),
-            mode: TransferMode::Sync,
             track_renames: false,
+            resolve_newer_conflict: true,
             is_daily: false,
             interval_minutes: "60".to_string(),
             daily_hour: "22".to_string(),
@@ -157,11 +151,8 @@ pub struct App {
     pub _tray: Option<TrayHandle>,
     pub tray_ids: Option<(String, String)>,
 
-    // Transfer tab state
-    pub source_input: String,
-    pub destination_input: String,
-    pub mode: TransferMode,
-    pub track_renames: bool,
+    // Unified BiSync & Schedule tab state
+    pub bisync_form: BiSyncForm,
     pub show_raw_command: bool,
     pub show_confirm_command: bool,
     pub transfer_error: Option<String>,
@@ -188,10 +179,8 @@ pub struct App {
     pub browser_request_id: u64,
     pub show_hidden_files: bool,
 
-    // Scheduler tab state
+    // Persisted BiSync schedules
     pub schedules: Vec<ScheduledJob>,
-    pub schedule_form: Option<ScheduleForm>,
-    pub schedule_form_seq: u64,
     pub scheduler_status: Option<String>,
     pub schedule_load_error: Option<String>,
     pub schedule_save_seq: u64,
@@ -220,17 +209,25 @@ pub enum Message {
     TrayEvent(TrayAction),
     SelectTab(Tab),
 
-    // Transfer tab
+    // Unified BiSync tab
+    FormNameChanged(String),
     SourceChanged(String),
     DestinationChanged(String),
     SwapPaths,
     ToggleTrackRenames(bool),
+    ToggleResolveNewer(bool),
+    FormKindChanged(bool),
+    FormIntervalChanged(String),
+    FormHourChanged(String),
+    FormMinuteChanged(String),
     PickSourceFolder,
     PickDestinationFolder,
     SourceFolderPicked(Option<String>),
     DestinationFolderPicked(Option<String>),
     RequestDryRun,
-    RequestRun,
+    RequestRunAndSave,
+    SaveProfileOnly,
+    CancelEditProfile,
     ToggleRawCommand,
     ToggleConfirmCommand,
     DismissRunSummary,
@@ -273,27 +270,13 @@ pub enum Message {
     CopyLogsToClipboard,
     ClearLogs,
 
-    // Scheduler tab
+    // Saved BiSync schedule actions
     SchedulerTick(DateTime<Utc>),
     ToggleSchedule(Uuid),
+    TestRunSchedule(Uuid),
     RunScheduleNow(Uuid),
+    EditSchedule(Uuid),
     DeleteSchedule(Uuid),
-    OpenNewScheduleForm,
-    OpenEditScheduleForm(Uuid),
-    CloseScheduleForm,
-    PickScheduleSourceLocal,
-    PickScheduleDestLocal,
-    ScheduleSourcePicked(u64, Option<String>),
-    ScheduleDestPicked(u64, Option<String>),
-    ScheduleFormName(String),
-    ScheduleFormSource(String),
-    ScheduleFormDestination(String),
-    ScheduleFormTrackRenames(bool),
-    ScheduleFormKind(bool),
-    ScheduleFormInterval(String),
-    ScheduleFormHour(String),
-    ScheduleFormMinute(String),
-    SaveScheduleForm,
     SchedulesSaved(u64, Result<(), String>),
     HistorySaved(u64, Result<(), String>),
 
@@ -344,10 +327,7 @@ impl App {
             active_tab: Tab::Transfer,
             _tray: tray_handle,
             tray_ids,
-            source_input: String::new(),
-            destination_input: String::new(),
-            mode: TransferMode::Sync,
-            track_renames: false,
+            bisync_form: BiSyncForm::default(),
             show_raw_command: false,
             show_confirm_command: false,
             transfer_error: None,
@@ -370,8 +350,6 @@ impl App {
             browser_request_id: 1,
             show_hidden_files: false,
             schedules,
-            schedule_form: None,
-            schedule_form_seq: 0,
             scheduler_status,
             schedule_load_error,
             schedule_save_seq: 0,
@@ -410,7 +388,7 @@ impl App {
     pub fn title(&self, _window: window::Id) -> String {
         if let Some(active) = &self.active_transfer {
             let tag = if active.dry_run { " [Test Run]" } else { "" };
-            format!("Rclone UI — Syncing{tag}")
+            format!("Rclone UI — BiSyncing{tag}")
         } else {
             "Rclone UI".to_string()
         }
@@ -514,24 +492,56 @@ impl App {
                 Task::none()
             }
 
-            // Transfer tab
+            // Unified BiSync tab
+            Message::FormNameChanged(v) => {
+                self.bisync_form.name = v;
+                self.bisync_form.error = None;
+                Task::none()
+            }
             Message::SourceChanged(s) => {
-                self.source_input = s;
+                self.bisync_form.source = s;
+                self.bisync_form.error = None;
                 self.transfer_error = None;
                 Task::none()
             }
             Message::DestinationChanged(d) => {
-                self.destination_input = d;
+                self.bisync_form.destination = d;
+                self.bisync_form.error = None;
                 self.transfer_error = None;
                 Task::none()
             }
             Message::SwapPaths => {
-                std::mem::swap(&mut self.source_input, &mut self.destination_input);
+                std::mem::swap(&mut self.bisync_form.source, &mut self.bisync_form.destination);
+                self.bisync_form.error = None;
                 self.transfer_error = None;
                 Task::none()
             }
             Message::ToggleTrackRenames(enabled) => {
-                self.track_renames = enabled;
+                self.bisync_form.track_renames = enabled;
+                Task::none()
+            }
+            Message::ToggleResolveNewer(enabled) => {
+                self.bisync_form.resolve_newer_conflict = enabled;
+                Task::none()
+            }
+            Message::FormKindChanged(is_daily) => {
+                self.bisync_form.is_daily = is_daily;
+                self.bisync_form.error = None;
+                Task::none()
+            }
+            Message::FormIntervalChanged(v) => {
+                self.bisync_form.interval_minutes = v;
+                self.bisync_form.error = None;
+                Task::none()
+            }
+            Message::FormHourChanged(v) => {
+                self.bisync_form.daily_hour = v;
+                self.bisync_form.error = None;
+                Task::none()
+            }
+            Message::FormMinuteChanged(v) => {
+                self.bisync_form.daily_minute = v;
+                self.bisync_form.error = None;
                 Task::none()
             }
             Message::PickSourceFolder => Task::perform(pick_folder_async(), Message::SourceFolderPicked),
@@ -540,64 +550,96 @@ impl App {
             }
             Message::SourceFolderPicked(path) => {
                 if let Some(p) = path {
-                    self.source_input = p;
+                    self.bisync_form.source = p;
+                    self.bisync_form.error = None;
                     self.transfer_error = None;
                 }
                 Task::none()
             }
             Message::DestinationFolderPicked(path) => {
                 if let Some(p) = path {
-                    self.destination_input = p;
+                    self.bisync_form.destination = p;
+                    self.bisync_form.error = None;
                     self.transfer_error = None;
                 }
                 Task::none()
             }
             Message::RequestDryRun => {
+                let resync = self
+                    .bisync_form
+                    .editing_id
+                    .and_then(|id| self.schedules.iter().find(|j| j.id == id))
+                    .is_none_or(|j| {
+                        j.needs_resync
+                            || j.source != self.bisync_form.source
+                            || j.destination != self.bisync_form.destination
+                    });
                 let req = TransferRequest {
-                    source: self.source_input.clone(),
-                    destination: self.destination_input.clone(),
-                    mode: self.mode,
+                    source: self.bisync_form.source.clone(),
+                    destination: self.bisync_form.destination.clone(),
+                    mode: TransferMode::BiSync,
                     dry_run: true,
-                    track_renames: self.track_renames,
+                    track_renames: self.bisync_form.track_renames,
+                    resync,
+                    resolve_newer_conflict: self.bisync_form.resolve_newer_conflict,
                 };
                 self.start_transfer(req, None)
             }
-            Message::RequestRun => {
+            Message::RequestRunAndSave => {
                 if self.active_transfer.is_some() {
-                    let msg = "A transfer is already running. Wait for it to finish or click Stop first.";
+                    let msg = "A BiSync transfer is already running. Wait for it to finish or click Stop first.";
                     self.transfer_error = Some(msg.to_string());
                     self.push_log("warn", msg, false);
                     return Task::none();
                 }
-                let req = TransferRequest {
-                    source: self.source_input.clone(),
-                    destination: self.destination_input.clone(),
-                    mode: self.mode,
-                    dry_run: false,
-                    track_renames: self.track_renames,
+                let job = match self.build_job_from_form() {
+                    Ok(j) => j,
+                    Err(err) => {
+                        self.bisync_form.error = Some(err);
+                        return Task::none();
+                    }
                 };
-                if let Err(err) = req.validate() {
-                    self.transfer_error = Some(err.to_string());
-                    return Task::none();
-                }
-                if req.mode.is_destructive() {
-                    self.show_confirm_command = false;
-                    self.confirm_modal = Some(ConfirmModal {
-                        bare_remote_warning: is_destructive_bare_root(
-                            req.mode,
-                            &req.source,
-                            &req.destination,
-                        ),
-                        action: ConfirmAction::StartTransfer {
-                            request: req.clone(),
-                            schedule_id: None,
-                        },
-                        request: req,
-                    });
-                    Task::none()
-                } else {
-                    self.start_transfer(req, None)
-                }
+                let req = TransferRequest {
+                    source: job.source.clone(),
+                    destination: job.destination.clone(),
+                    mode: TransferMode::BiSync,
+                    dry_run: false,
+                    track_renames: job.track_renames,
+                    resync: job.needs_resync,
+                    resolve_newer_conflict: job.resolve_newer_conflict,
+                };
+                self.show_confirm_command = false;
+                self.confirm_modal = Some(ConfirmModal {
+                    bare_remote_warning: is_destructive_bare_root(
+                        req.mode,
+                        &req.source,
+                        &req.destination,
+                    ),
+                    action: ConfirmAction::StartTransfer {
+                        request: req.clone(),
+                        schedule_id: Some(job.id),
+                        save_profile: Some(job),
+                    },
+                    request: req,
+                });
+                Task::none()
+            }
+            Message::SaveProfileOnly => {
+                let job = match self.build_job_from_form() {
+                    Ok(j) => j,
+                    Err(err) => {
+                        self.bisync_form.error = Some(err);
+                        return Task::none();
+                    }
+                };
+                self.upsert_schedule(job);
+                self.bisync_form = BiSyncForm::default();
+                self.scheduler_status = None;
+                self.save_schedules_task()
+            }
+            Message::CancelEditProfile => {
+                self.bisync_form = BiSyncForm::default();
+                Task::none()
             }
             Message::ToggleRawCommand => {
                 self.show_raw_command = !self.show_raw_command;
@@ -617,20 +659,17 @@ impl App {
                         ConfirmAction::StartTransfer {
                             request,
                             schedule_id,
-                        } => self.start_transfer(request, schedule_id),
-                        ConfirmAction::SaveSchedule { job, is_edit } => {
-                            if is_edit {
-                                if let Some(existing) =
-                                    self.schedules.iter_mut().find(|j| j.id == job.id)
-                                {
-                                    *existing = job;
-                                }
-                            } else {
-                                self.schedules.push(job);
+                            save_profile,
+                        } => {
+                            let mut save_task = Task::none();
+                            if let Some(job) = save_profile {
+                                self.upsert_schedule(job);
+                                self.bisync_form = BiSyncForm::default();
+                                self.scheduler_status = None;
+                                save_task = self.save_schedules_task();
                             }
-                            self.schedule_form = None;
-                            self.scheduler_status = None;
-                            self.save_schedules_task()
+                            let run_task = self.start_transfer(request, schedule_id);
+                            Task::batch([save_task, run_task])
                         }
                     }
                 } else {
@@ -731,33 +770,19 @@ impl App {
                 );
                 match picker.target {
                     RemotePickerTarget::TransferSource => {
-                        self.source_input = final_path;
+                        self.bisync_form.source = final_path;
+                        self.bisync_form.error = None;
                         self.transfer_error = None;
                     }
                     RemotePickerTarget::TransferDest => {
-                        self.destination_input = final_path;
+                        self.bisync_form.destination = final_path;
+                        self.bisync_form.error = None;
                         self.transfer_error = None;
                     }
                     RemotePickerTarget::MountRemote => {
                         self.mount_config.remote_path = final_path;
                         self.mount_error = None;
                         return self.save_mount_config_task();
-                    }
-                    RemotePickerTarget::ScheduleSource(seq) => {
-                        if seq == self.schedule_form_seq {
-                            if let Some(form) = &mut self.schedule_form {
-                                form.source = final_path;
-                                form.error = None;
-                            }
-                        }
-                    }
-                    RemotePickerTarget::ScheduleDest(seq) => {
-                        if seq == self.schedule_form_seq {
-                            if let Some(form) = &mut self.schedule_form {
-                                form.destination = final_path;
-                                form.error = None;
-                            }
-                        }
                     }
                 }
                 Task::none()
@@ -875,12 +900,14 @@ impl App {
                 Task::none()
             }
             Message::UseAsSource(path) => {
-                self.source_input = path;
+                self.bisync_form.source = path;
+                self.bisync_form.error = None;
                 self.active_tab = Tab::Transfer;
                 Task::none()
             }
             Message::UseAsDestination(path) => {
-                self.destination_input = path;
+                self.bisync_form.destination = path;
+                self.bisync_form.error = None;
                 self.active_tab = Tab::Transfer;
                 Task::none()
             }
@@ -895,7 +922,7 @@ impl App {
                     .logs
                     .iter()
                     .map(|l| {
-                        let tag = if l.dry_run { "[DRY-RUN] " } else { "" };
+                        let tag = if l.dry_run { "[Test Run] " } else { "" };
                         format!("[{}] [{}] {tag}{}", l.timestamp, l.level.to_uppercase(), l.message)
                     })
                     .collect::<Vec<_>>()
@@ -907,7 +934,7 @@ impl App {
                 self.save_history_task()
             }
 
-            // Scheduler tab
+            // Saved BiSync schedule actions
             Message::SchedulerTick(now) => self.handle_scheduler_tick(now),
             Message::ToggleSchedule(id) => {
                 let now = Utc::now();
@@ -924,6 +951,21 @@ impl App {
                 }
                 self.save_schedules_task()
             }
+            Message::TestRunSchedule(id) => {
+                if let Some(job) = self.schedules.iter().find(|j| j.id == id).cloned() {
+                    let req = TransferRequest {
+                        source: job.source,
+                        destination: job.destination,
+                        mode: job.mode,
+                        dry_run: true,
+                        track_renames: job.track_renames,
+                        resync: job.needs_resync,
+                        resolve_newer_conflict: job.resolve_newer_conflict,
+                    };
+                    return self.start_transfer(req, Some(id));
+                }
+                Task::none()
+            }
             Message::RunScheduleNow(id) => {
                 if let Some(job) = self.schedules.iter().find(|j| j.id == id).cloned() {
                     let req = TransferRequest {
@@ -932,47 +974,31 @@ impl App {
                         mode: job.mode,
                         dry_run: false,
                         track_renames: job.track_renames,
+                        resync: job.needs_resync,
+                        resolve_newer_conflict: job.resolve_newer_conflict,
                     };
                     if let Err(err) = req.validate() {
                         self.scheduler_status = Some(err.to_string());
                         return Task::none();
                     }
-                    if req.mode.is_destructive() {
-                        self.show_confirm_command = false;
-                        self.confirm_modal = Some(ConfirmModal {
-                            bare_remote_warning: is_destructive_bare_root(
-                                req.mode,
-                                &req.source,
-                                &req.destination,
-                            ),
-                            action: ConfirmAction::StartTransfer {
-                                request: req.clone(),
-                                schedule_id: Some(id),
-                            },
-                            request: req,
-                        });
-                        return Task::none();
-                    }
-                    return self.start_transfer(req, Some(id));
+                    self.show_confirm_command = false;
+                    self.confirm_modal = Some(ConfirmModal {
+                        bare_remote_warning: is_destructive_bare_root(
+                            req.mode,
+                            &req.source,
+                            &req.destination,
+                        ),
+                        action: ConfirmAction::StartTransfer {
+                            request: req.clone(),
+                            schedule_id: Some(id),
+                            save_profile: None,
+                        },
+                        request: req,
+                    });
                 }
                 Task::none()
             }
-            Message::DeleteSchedule(id) => {
-                self.schedules.retain(|j| j.id != id);
-                self.save_schedules_task()
-            }
-            Message::OpenNewScheduleForm => {
-                self.schedule_form_seq += 1;
-                self.schedule_form = Some(ScheduleForm {
-                    source: self.source_input.clone(),
-                    destination: self.destination_input.clone(),
-                    mode: self.mode,
-                    track_renames: self.track_renames,
-                    ..ScheduleForm::default()
-                });
-                Task::none()
-            }
-            Message::OpenEditScheduleForm(id) => {
+            Message::EditSchedule(id) => {
                 if let Some(job) = self.schedules.iter().find(|j| j.id == id) {
                     let (is_daily, interval_minutes, daily_hour, daily_minute) = match job.schedule {
                         ScheduleKind::Interval { minutes } => {
@@ -982,107 +1008,29 @@ impl App {
                             (true, "60".to_string(), format!("{hour:02}"), format!("{minute:02}"))
                         }
                     };
-                    self.schedule_form_seq += 1;
-                    self.schedule_form = Some(ScheduleForm {
+                    self.bisync_form = BiSyncForm {
                         editing_id: Some(id),
                         name: job.name.clone(),
                         source: job.source.clone(),
                         destination: job.destination.clone(),
-                        mode: job.mode,
                         track_renames: job.track_renames,
+                        resolve_newer_conflict: job.resolve_newer_conflict,
                         is_daily,
                         interval_minutes,
                         daily_hour,
                         daily_minute,
                         error: None,
-                    });
+                    };
                 }
                 Task::none()
             }
-            Message::CloseScheduleForm => {
-                self.schedule_form_seq += 1;
-                self.schedule_form = None;
-                Task::none()
-            }
-            Message::PickScheduleSourceLocal => {
-                let seq = self.schedule_form_seq;
-                Task::perform(pick_folder_async(), move |p| {
-                    Message::ScheduleSourcePicked(seq, p)
-                })
-            }
-            Message::PickScheduleDestLocal => {
-                let seq = self.schedule_form_seq;
-                Task::perform(pick_folder_async(), move |p| {
-                    Message::ScheduleDestPicked(seq, p)
-                })
-            }
-            Message::ScheduleSourcePicked(seq, path) => {
-                if seq == self.schedule_form_seq {
-                    if let (Some(p), Some(form)) = (path, &mut self.schedule_form) {
-                        form.source = p;
-                        form.error = None;
-                    }
+            Message::DeleteSchedule(id) => {
+                if self.bisync_form.editing_id == Some(id) {
+                    self.bisync_form = BiSyncForm::default();
                 }
-                Task::none()
+                self.schedules.retain(|j| j.id != id);
+                self.save_schedules_task()
             }
-            Message::ScheduleDestPicked(seq, path) => {
-                if seq == self.schedule_form_seq {
-                    if let (Some(p), Some(form)) = (path, &mut self.schedule_form) {
-                        form.destination = p;
-                        form.error = None;
-                    }
-                }
-                Task::none()
-            }
-            Message::ScheduleFormName(v) => {
-                if let Some(f) = &mut self.schedule_form {
-                    f.name = v;
-                }
-                Task::none()
-            }
-            Message::ScheduleFormSource(v) => {
-                if let Some(f) = &mut self.schedule_form {
-                    f.source = v;
-                }
-                Task::none()
-            }
-            Message::ScheduleFormDestination(v) => {
-                if let Some(f) = &mut self.schedule_form {
-                    f.destination = v;
-                }
-                Task::none()
-            }
-            Message::ScheduleFormTrackRenames(enabled) => {
-                if let Some(f) = &mut self.schedule_form {
-                    f.track_renames = enabled;
-                }
-                Task::none()
-            }
-            Message::ScheduleFormKind(daily) => {
-                if let Some(f) = &mut self.schedule_form {
-                    f.is_daily = daily;
-                }
-                Task::none()
-            }
-            Message::ScheduleFormInterval(v) => {
-                if let Some(f) = &mut self.schedule_form {
-                    f.interval_minutes = v;
-                }
-                Task::none()
-            }
-            Message::ScheduleFormHour(v) => {
-                if let Some(f) = &mut self.schedule_form {
-                    f.daily_hour = v;
-                }
-                Task::none()
-            }
-            Message::ScheduleFormMinute(v) => {
-                if let Some(f) = &mut self.schedule_form {
-                    f.daily_minute = v;
-                }
-                Task::none()
-            }
-            Message::SaveScheduleForm => self.apply_schedule_form(),
             Message::SchedulesSaved(seq, res) => {
                 self.schedule_saved_seq = self.schedule_saved_seq.max(seq);
                 if let Err(err) = res {
@@ -1178,7 +1126,6 @@ impl App {
                 Tab::Mount => mount_view::view(self),
                 Tab::Browser => browser_view::view(self),
                 Tab::Monitor => monitor_view::view(self),
-                Tab::Scheduler => scheduler_view::view(self),
             }
         };
 
@@ -1205,11 +1152,10 @@ impl App {
         };
 
         let tabs = row![
-            tab_btn("Sync", Tab::Transfer, "Sync files and folders between your computer and cloud storage."),
+            tab_btn("BiSync", Tab::Transfer, "Two-way sync and automatic schedules between Folder 1 and Folder 2."),
             tab_btn("Mount", Tab::Mount, "Connect a cloud folder so you can browse and open it directly in your file manager."),
             tab_btn("Browse", Tab::Browser, "Explore local and cloud folders."),
             tab_btn("Activity & Logs", Tab::Monitor, "View live transfer progress and saved session logs."),
-            tab_btn("Schedules", Tab::Scheduler, "Manage recurring automatic sync schedules."),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -1221,7 +1167,7 @@ impl App {
             } else {
                 0.0
             };
-            let label = format!("Syncing{tag} • {:.0}%", pct);
+            let label = format!("BiSyncing{tag} • {:.0}%", pct);
             container(
                 text(label)
                     .size(12)
@@ -1415,17 +1361,40 @@ impl App {
                 });
 
                 let mut tasks = vec![self.save_history_task()];
+                let needs_baseline_rebuild = !dry_run
+                    && !success
+                    && !cancelled
+                    && finished.as_ref().is_some_and(|f| {
+                        f.recent_highlights.iter().any(|h| {
+                            let lower = h.to_lowercase();
+                            lower.contains("cannot find prior")
+                                || lower.contains("prior lock file")
+                                || lower.contains("must run --resync")
+                        })
+                    });
                 if let Some(sched_id) = finished.as_ref().and_then(|f| f.schedule_id) {
                     let expected_rev = finished.as_ref().and_then(|f| f.schedule_revision);
                     let now = Utc::now();
                     if let Some(job) = self.schedules.iter_mut().find(|j| j.id == sched_id) {
                         job.last_run = Some(now);
                         job.last_status = Some(summary.clone());
+                        if !dry_run && success {
+                            job.needs_resync = false;
+                        } else if needs_baseline_rebuild {
+                            job.needs_resync = true;
+                        }
                         if expected_rev == Some(job.revision) {
                             job.advance_next_run(now);
                         }
                     }
                     tasks.push(self.save_schedules_task());
+                }
+                if needs_baseline_rebuild {
+                    self.push_log(
+                        "warn",
+                        "BiSync baseline will be rebuilt automatically on the next run.",
+                        dry_run,
+                    );
                 }
 
                 // Send a native KDE Plasma notification for real transfers, scheduled runs, or when in tray.
@@ -1435,7 +1404,7 @@ impl App {
                     } else if dry_run {
                         "Test Run Complete".to_string()
                     } else {
-                        "Sync Complete".to_string()
+                        "BiSync Complete".to_string()
                     };
                     history::send_desktop_notification(title, summary);
                 }
@@ -1637,138 +1606,109 @@ impl App {
             mode: job.mode,
             dry_run: false,
             track_renames: job.track_renames,
+            resync: job.needs_resync,
+            resolve_newer_conflict: job.resolve_newer_conflict,
         };
         let id = job.id;
         self.push_log("info", format!("[Scheduler] Running schedule '{job_name}'"), false);
         self.start_transfer(req, Some(id))
     }
 
-    fn apply_schedule_form(&mut self) -> Task<Message> {
-        let Some(mut form) = self.schedule_form.take() else {
-            return Task::none();
+    fn build_job_from_form(&self) -> Result<ScheduledJob, String> {
+        let form = &self.bisync_form;
+        let test_req = TransferRequest {
+            source: form.source.clone(),
+            destination: form.destination.clone(),
+            mode: TransferMode::BiSync,
+            dry_run: false,
+            track_renames: form.track_renames,
+            resync: true,
+            resolve_newer_conflict: form.resolve_newer_conflict,
         };
-        if form.name.trim().is_empty()
-            || form.source.trim().is_empty()
-            || form.destination.trim().is_empty()
-        {
-            form.error = Some("Name, Source, and Destination are required.".to_string());
-            self.schedule_form = Some(form);
-            return Task::none();
-        }
+        test_req.validate().map_err(|e| e.to_string())?;
 
         let schedule_kind = if form.is_daily {
-            let Ok(h) = form.daily_hour.trim().parse::<u8>() else {
-                form.error = Some("Hour must be a number between 0 and 23.".to_string());
-                self.schedule_form = Some(form);
-                return Task::none();
-            };
-            let Ok(m) = form.daily_minute.trim().parse::<u8>() else {
-                form.error = Some("Minute must be a number between 0 and 59.".to_string());
-                self.schedule_form = Some(form);
-                return Task::none();
-            };
+            let h = form
+                .daily_hour
+                .trim()
+                .parse::<u8>()
+                .map_err(|_| "Hour must be a number between 0 and 23.".to_string())?;
+            let m = form
+                .daily_minute
+                .trim()
+                .parse::<u8>()
+                .map_err(|_| "Minute must be a number between 0 and 59.".to_string())?;
             if h > 23 || m > 59 {
-                form.error = Some("Hour (0–23) or minute (0–59) is out of range.".to_string());
-                self.schedule_form = Some(form);
-                return Task::none();
+                return Err("Hour (0–23) or minute (0–59) is out of range.".to_string());
             }
             ScheduleKind::Daily { hour: h, minute: m }
         } else {
-            let Ok(mins) = form.interval_minutes.trim().parse::<u64>() else {
-                form.error = Some("Interval minutes must be a positive number.".to_string());
-                self.schedule_form = Some(form);
-                return Task::none();
-            };
+            let mins = form
+                .interval_minutes
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| "Interval minutes must be a positive number.".to_string())?;
             if mins == 0 {
-                form.error = Some("Interval must be at least 1 minute.".to_string());
-                self.schedule_form = Some(form);
-                return Task::none();
+                return Err("Interval must be at least 1 minute.".to_string());
             }
             ScheduleKind::Interval { minutes: mins }
         };
 
         let now = Utc::now();
-        if let Err(err) = try_compute_next_run(schedule_kind, now) {
-            form.error = Some(err);
-            self.schedule_form = Some(form);
-            return Task::none();
-        }
+        try_compute_next_run(schedule_kind, now)?;
 
         if let Some(load_err) = &self.schedule_load_error {
-            form.error = Some(format!(
+            return Err(format!(
                 "Cannot save until the schedule file error is resolved: {load_err}"
             ));
-            self.schedule_form = Some(form);
-            return Task::none();
         }
 
-        let candidate_job = if let Some(edit_id) = form.editing_id {
-            let Some(mut updated) = self.schedules.iter().find(|j| j.id == edit_id).cloned() else {
-                self.scheduler_status = None;
-                return Task::none();
-            };
-            updated.name = form.name.trim().to_string();
-            updated.source = form.source.clone();
-            updated.destination = form.destination.clone();
-            updated.mode = form.mode;
-            updated.track_renames = form.track_renames;
-            updated.schedule = schedule_kind;
-            updated.bump_revision();
-            updated.advance_next_run(now);
-            (updated, true)
+        let name = if form.name.trim().is_empty() {
+            default_profile_name(&form.source, &form.destination)
         } else {
-            match ScheduledJob::try_new(
-                form.name.trim().to_string(),
-                form.source.clone(),
-                form.destination.clone(),
-                form.mode,
-                schedule_kind,
-                now,
-            ) {
-                Ok(mut job) => {
-                    job.track_renames = form.track_renames;
-                    (job, false)
-                }
-                Err(err) => {
-                    form.error = Some(err);
-                    self.schedule_form = Some(form);
-                    return Task::none();
-                }
-            }
+            form.name.trim().to_string()
         };
 
-        let (job, is_edit) = candidate_job;
-        if job.mode.is_destructive() {
-            let req = TransferRequest {
-                source: job.source.clone(),
-                destination: job.destination.clone(),
-                mode: job.mode,
-                dry_run: false,
-                track_renames: job.track_renames,
-            };
-            self.schedule_form = Some(form);
-            self.show_confirm_command = false;
-            self.confirm_modal = Some(ConfirmModal {
-                bare_remote_warning: is_destructive_bare_root(
-                    req.mode,
-                    &req.source,
-                    &req.destination,
-                ),
-                action: ConfirmAction::SaveSchedule { job, is_edit },
-                request: req,
-            });
-            return Task::none();
+        if let Some(edit_id) = form.editing_id {
+            if let Some(mut updated) = self.schedules.iter().find(|j| j.id == edit_id).cloned() {
+                let paths_changed =
+                    updated.source != form.source || updated.destination != form.destination;
+                updated.name = name;
+                updated.source = form.source.clone();
+                updated.destination = form.destination.clone();
+                updated.mode = TransferMode::BiSync;
+                updated.track_renames = form.track_renames;
+                updated.resolve_newer_conflict = form.resolve_newer_conflict;
+                if paths_changed {
+                    updated.needs_resync = true;
+                }
+                updated.schedule = schedule_kind;
+                updated.enabled = true;
+                updated.bump_revision();
+                updated.advance_next_run(now);
+                return Ok(updated);
+            }
         }
 
-        if is_edit {
-            if let Some(existing) = self.schedules.iter_mut().find(|j| j.id == job.id) {
-                *existing = job;
-            }
+        let mut job = ScheduledJob::try_new(
+            name,
+            form.source.clone(),
+            form.destination.clone(),
+            TransferMode::BiSync,
+            schedule_kind,
+            now,
+        )?;
+        job.track_renames = form.track_renames;
+        job.resolve_newer_conflict = form.resolve_newer_conflict;
+        Ok(job)
+    }
+
+    fn upsert_schedule(&mut self, job: ScheduledJob) {
+        if let Some(existing) = self.schedules.iter_mut().find(|j| j.id == job.id) {
+            *existing = job;
         } else {
             self.schedules.push(job);
         }
-        self.scheduler_status = None;
-        self.save_schedules_task()
     }
 
     fn save_schedules_task(&mut self) -> Task<Message> {
@@ -1817,17 +1757,9 @@ impl App {
 
     fn open_remote_picker(&mut self, target: RemotePickerTarget) -> Task<Message> {
         let existing_value = match target {
-            RemotePickerTarget::TransferSource => self.source_input.trim(),
-            RemotePickerTarget::TransferDest => self.destination_input.trim(),
+            RemotePickerTarget::TransferSource => self.bisync_form.source.trim(),
+            RemotePickerTarget::TransferDest => self.bisync_form.destination.trim(),
             RemotePickerTarget::MountRemote => self.mount_config.remote_path.trim(),
-            RemotePickerTarget::ScheduleSource(_) => self
-                .schedule_form
-                .as_ref()
-                .map_or("", |f| f.source.trim()),
-            RemotePickerTarget::ScheduleDest(_) => self
-                .schedule_form
-                .as_ref()
-                .map_or("", |f| f.destination.trim()),
         };
 
         let (selected_remote, current_path) = if browser::is_remote_path(existing_value) {
@@ -2015,4 +1947,17 @@ pub fn format_eta(eta: Option<f64>) -> String {
         }
         _ => "-".to_string(),
     }
+}
+
+fn default_profile_name(source: &str, destination: &str) -> String {
+    let short = |path: &str| -> String {
+        let trimmed = path.trim().trim_end_matches('/');
+        trimmed
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed)
+            .to_string()
+    };
+    format!("{} <-> {}", short(source), short(destination))
 }

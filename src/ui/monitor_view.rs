@@ -145,7 +145,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     let log_content: Element<'_, Message> = if app.logs.is_empty() {
         container(
-            text("No activity yet. Start a Test Run or Sync from the Sync tab to see live progress and logs here.")
+            text("No activity yet. Start a Test Run or BiSync from the BiSync tab to see live progress and logs here.")
                 .size(13)
                 .color(theme::TEXT_MUTED),
         )

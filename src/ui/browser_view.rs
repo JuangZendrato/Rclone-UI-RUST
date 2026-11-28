@@ -125,23 +125,23 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let is_loading = matches!(app.browser_state, BrowserLoadState::Loading);
     let quick_assign = row![
         theme::with_tooltip(
-            button(text("Set as Source").size(12))
+            button(text("Set as Folder 1").size(12))
                 .on_press_maybe(
                     (!is_loading).then(|| Message::UseAsSource(app.browser_loaded_path.clone()))
                 )
                 .style(theme::button_secondary)
                 .padding([5, 10]),
-            "Use the currently open folder as Source on the Sync tab.",
+            "Use the currently open folder as Folder 1 on the BiSync tab.",
         ),
         theme::with_tooltip(
-            button(text("Set as Destination").size(12))
+            button(text("Set as Folder 2").size(12))
                 .on_press_maybe(
                     (!is_loading)
                         .then(|| Message::UseAsDestination(app.browser_loaded_path.clone()))
                 )
                 .style(theme::button_secondary)
                 .padding([5, 10]),
-            "Use the currently open folder as Destination on the Sync tab.",
+            "Use the currently open folder as Folder 2 on the BiSync tab.",
         ),
     ]
     .spacing(8);
