@@ -4,12 +4,13 @@ use crate::history::{self, load_history_sync, save_history, LogEntry, RunSummary
 use crate::rclone::browser::{self, LsEntry};
 use crate::rclone::command::{is_destructive_bare_root, TransferMode, TransferRequest};
 use crate::rclone::log_parser::{ParsedLine, RcloneStats};
+use crate::rclone::mount::{self, load_mount_config_sync, save_mount_config, MountConfig, MountEvent};
 use crate::rclone::runner::{self, RunnerEvent};
 use crate::scheduler::model::{
     load_schedules_sync, save_schedules, try_compute_next_run, ScheduleKind, ScheduledJob,
 };
 use crate::tray::{self, TrayAction, TrayHandle};
-use crate::ui::{browser_view, monitor_view, scheduler_view, theme, transfer_view};
+use crate::ui::{browser_view, monitor_view, mount_view, scheduler_view, theme, transfer_view};
 use chrono::{DateTime, Local, Utc};
 use iced::widget::{button, column, container, row, rule, text};
 use iced::{window, Alignment, Background, Border, Color, Element, Length, Subscription, Task, Theme};
@@ -25,6 +26,7 @@ const MAX_SUMMARY_HIGHLIGHTS: usize = 5;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Transfer,
+    Mount,
     Browser,
     Monitor,
     Scheduler,
@@ -54,11 +56,21 @@ pub struct ActiveTransfer {
     pub cancel_tx: watch::Sender<bool>,
 }
 
+/// State of the currently running `rclone mount` process.
+#[derive(Debug, Clone)]
+pub struct ActiveMount {
+    pub pid: u32,
+    pub remote_path: String,
+    pub mount_point: String,
+    pub cancel_tx: watch::Sender<bool>,
+}
+
 /// Target field for the inline Remote Folder Picker modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemotePickerTarget {
     TransferSource,
     TransferDest,
+    MountRemote,
     ScheduleSource(u64),
     ScheduleDest(u64),
 }
@@ -186,6 +198,14 @@ pub struct App {
     pub history_save_seq: u64,
     pub history_saved_seq: u64,
 
+    // Mount tab state
+    pub mount_config: MountConfig,
+    pub mount_save_seq: u64,
+    pub mount_saved_seq: u64,
+    pub active_mount: Option<ActiveMount>,
+    pub mount_error: Option<String>,
+    pub show_mount_command: bool,
+
     // Graceful shutdown state
     pub pending_exit: bool,
 }
@@ -274,6 +294,19 @@ pub enum Message {
     SaveScheduleForm,
     SchedulesSaved(u64, Result<(), String>),
     HistorySaved(u64, Result<(), String>),
+
+    // Mount tab
+    MountRemoteChanged(String),
+    MountPointChanged(String),
+    PickMountPointFolder,
+    MountPointPicked(Option<String>),
+    ToggleAutoMount(bool),
+    ToggleMountCommand,
+    StartMount,
+    StopMount,
+    OpenMountedFolder,
+    MountEvent(MountEvent),
+    MountConfigSaved(u64, Result<(), String>),
 }
 
 impl App {
@@ -300,6 +333,9 @@ impl App {
             Ok(list) => (list, None, None),
             Err(err) => (Vec::new(), Some(err.clone()), Some(err)),
         };
+
+        let mount_config = load_mount_config_sync();
+        let should_auto_mount = mount_config.auto_mount;
 
         let app = Self {
             main_window: None,
@@ -339,6 +375,12 @@ impl App {
             schedule_saved_seq: 0,
             history_save_seq: 0,
             history_saved_seq: 0,
+            mount_config,
+            mount_save_seq: 0,
+            mount_saved_seq: 0,
+            active_mount: None,
+            mount_error: None,
+            show_mount_command: false,
             pending_exit: false,
         };
 
@@ -350,15 +392,16 @@ impl App {
             |res| Message::RemotesLoaded(1, res),
         );
         let load_home_task = app.fetch_browser_task(home_dir, 1);
+        let mut startup_tasks = vec![
+            open_task.map(move |_| Message::WindowOpened(id)),
+            load_remotes_task,
+            load_home_task,
+        ];
+        if should_auto_mount {
+            startup_tasks.push(app.start_mount());
+        }
 
-        (
-            app,
-            Task::batch([
-                open_task.map(move |_| Message::WindowOpened(id)),
-                load_remotes_task,
-                load_home_task,
-            ]),
-        )
+        (app, Task::batch(startup_tasks))
     }
 
     pub fn title(&self, _window: window::Id) -> String {
@@ -409,15 +452,20 @@ impl App {
                 }
                 let has_enabled_schedules = self.schedules.iter().any(|s| s.enabled);
                 let has_active = self.active_transfer.is_some();
-                let has_pending_save = self.schedule_saved_seq < self.schedule_save_seq
-                    || self.history_saved_seq < self.history_save_seq;
-                if self._tray.is_some() && (has_enabled_schedules || has_active) {
+                let has_mount = self.active_mount.is_some();
+                let has_pending_save = self.has_pending_saves();
+                if self._tray.is_some() && (has_enabled_schedules || has_active || has_mount) {
                     self.main_window = None;
                     window::close(id)
-                } else if has_active || has_pending_save {
+                } else if has_active || has_mount || has_pending_save {
                     self.pending_exit = true;
                     if has_active {
                         self.cancel_active_if_any();
+                    }
+                    if has_mount {
+                        self.cancel_mount_if_any();
+                    }
+                    if has_active || has_mount {
                         self.last_status_banner = Some(
                             "STOPPING — Waiting for rclone to stop before exiting...".to_string(),
                         );
@@ -438,12 +486,17 @@ impl App {
             }
             Message::TrayEvent(TrayAction::Quit) => {
                 let has_active = self.active_transfer.is_some();
-                let has_pending_save = self.schedule_saved_seq < self.schedule_save_seq
-                    || self.history_saved_seq < self.history_save_seq;
-                if has_active || has_pending_save {
+                let has_mount = self.active_mount.is_some();
+                let has_pending_save = self.has_pending_saves();
+                if has_active || has_mount || has_pending_save {
                     self.pending_exit = true;
                     if has_active {
                         self.cancel_active_if_any();
+                    }
+                    if has_mount {
+                        self.cancel_mount_if_any();
+                    }
+                    if has_active || has_mount {
                         self.last_status_banner = Some(
                             "STOPPING — Waiting for rclone to stop before exiting...".to_string(),
                         );
@@ -676,6 +729,11 @@ impl App {
                     RemotePickerTarget::TransferDest => {
                         self.destination_input = final_path;
                         self.transfer_error = None;
+                    }
+                    RemotePickerTarget::MountRemote => {
+                        self.mount_config.remote_path = final_path;
+                        self.mount_error = None;
+                        return self.save_mount_config_task();
                     }
                     RemotePickerTarget::ScheduleSource(seq) => {
                         if seq == self.schedule_form_seq {
@@ -1025,11 +1083,7 @@ impl App {
                 if let Err(err) = res {
                     self.scheduler_status = Some(err);
                 }
-                if self.pending_exit
-                    && self.active_transfer.is_none()
-                    && self.schedule_saved_seq >= self.schedule_save_seq
-                    && self.history_saved_seq >= self.history_save_seq
-                {
+                if self.ready_to_exit() {
                     return iced::exit();
                 }
                 Task::none()
@@ -1039,11 +1093,67 @@ impl App {
                 if let Err(err) = res {
                     self.push_log("warn", format!("Failed to save history: {err}"), false);
                 }
-                if self.pending_exit
-                    && self.active_transfer.is_none()
-                    && self.schedule_saved_seq >= self.schedule_save_seq
-                    && self.history_saved_seq >= self.history_save_seq
-                {
+                if self.ready_to_exit() {
+                    return iced::exit();
+                }
+                Task::none()
+            }
+
+            // Mount tab
+            Message::MountRemoteChanged(r) => {
+                self.mount_config.remote_path = r;
+                self.mount_error = None;
+                self.save_mount_config_task()
+            }
+            Message::MountPointChanged(p) => {
+                self.mount_config.mount_point = p;
+                self.mount_error = None;
+                self.save_mount_config_task()
+            }
+            Message::PickMountPointFolder => {
+                Task::perform(pick_folder_async(), Message::MountPointPicked)
+            }
+            Message::MountPointPicked(path) => {
+                if let Some(p) = path {
+                    self.mount_config.mount_point = p;
+                    self.mount_error = None;
+                    return self.save_mount_config_task();
+                }
+                Task::none()
+            }
+            Message::ToggleAutoMount(enabled) => {
+                self.mount_config.auto_mount = enabled;
+                self.save_mount_config_task()
+            }
+            Message::ToggleMountCommand => {
+                self.show_mount_command = !self.show_mount_command;
+                Task::none()
+            }
+            Message::StartMount => {
+                let save = self.save_mount_config_task();
+                let start = self.start_mount();
+                Task::batch([save, start])
+            }
+            Message::StopMount => {
+                self.cancel_mount_if_any();
+                self.push_log("info", "[Mount] Unmounting cloud drive...", false);
+                Task::none()
+            }
+            Message::OpenMountedFolder => {
+                if let Some(active) = &self.active_mount {
+                    if let Err(err) = mount::open_in_file_manager(&active.mount_point) {
+                        self.mount_error = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            Message::MountEvent(event) => self.handle_mount_event(event),
+            Message::MountConfigSaved(seq, res) => {
+                self.mount_saved_seq = self.mount_saved_seq.max(seq);
+                if let Err(err) = res {
+                    self.mount_error = Some(err);
+                }
+                if self.ready_to_exit() {
                     return iced::exit();
                 }
                 Task::none()
@@ -1060,6 +1170,7 @@ impl App {
         } else {
             match self.active_tab {
                 Tab::Transfer => transfer_view::view(self),
+                Tab::Mount => mount_view::view(self),
                 Tab::Browser => browser_view::view(self),
                 Tab::Monitor => monitor_view::view(self),
                 Tab::Scheduler => scheduler_view::view(self),
@@ -1090,7 +1201,8 @@ impl App {
         };
 
         let tabs = row![
-            tab_btn("Transfer", Tab::Transfer),
+            tab_btn("Sync", Tab::Transfer),
+            tab_btn("Mount", Tab::Mount),
             tab_btn("Browse", Tab::Browser),
             tab_btn("Activity & Logs", Tab::Monitor),
             tab_btn("Schedules", Tab::Scheduler),
@@ -1141,10 +1253,15 @@ impl App {
             .align_y(Alignment::Center)
             .into()
         } else {
+            let default_idle = if self.active_mount.is_some() {
+                "MOUNTED — My Drive connected"
+            } else {
+                "IDLE — Ready"
+            };
             let idle_text = self
                 .last_status_banner
                 .as_deref()
-                .unwrap_or("IDLE — Ready");
+                .unwrap_or(default_idle);
             container(text(idle_text).size(13).color(Color::from_rgb(0.75, 0.92, 0.78)))
                 .padding([6, 10])
                 .style(|_| container::Style {
@@ -1336,10 +1453,7 @@ impl App {
                     history::send_desktop_notification(title, summary);
                 }
 
-                if self.pending_exit
-                    && self.schedule_saved_seq >= self.schedule_save_seq
-                    && self.history_saved_seq >= self.history_save_seq
-                {
+                if self.ready_to_exit() {
                     tasks.push(iced::exit());
                 }
                 Task::batch(tasks)
@@ -1384,13 +1498,96 @@ impl App {
                     history::send_desktop_notification(title, err);
                 }
 
-                if self.pending_exit
-                    && self.schedule_saved_seq >= self.schedule_save_seq
-                    && self.history_saved_seq >= self.history_save_seq
-                {
+                if self.ready_to_exit() {
                     tasks.push(iced::exit());
                 }
                 Task::batch(tasks)
+            }
+        }
+    }
+
+    fn start_mount(&mut self) -> Task<Message> {
+        if self.active_mount.is_some() {
+            return Task::none();
+        }
+        let remote_path = self.mount_config.remote_path.clone();
+        let mount_point = self.mount_config.mount_point.clone();
+        if let Err(err) = mount::validate_and_prepare_mount_point(&remote_path, &mount_point) {
+            self.mount_error = Some(err.clone());
+            self.push_log("error", format!("[Mount] {err}"), false);
+            return Task::none();
+        }
+
+        self.mount_error = None;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.active_mount = Some(ActiveMount {
+            pid: 0,
+            remote_path: remote_path.clone(),
+            mount_point: mount_point.clone(),
+            cancel_tx,
+        });
+        self.push_log(
+            "info",
+            format!("[Mount] Connecting '{remote_path}' to '{mount_point}'..."),
+            false,
+        );
+
+        Task::run(
+            iced::stream::channel(128, move |sender| {
+                mount::run_mount(remote_path, mount_point, cancel_rx, sender)
+            }),
+            Message::MountEvent,
+        )
+    }
+
+    fn handle_mount_event(&mut self, event: MountEvent) -> Task<Message> {
+        match event {
+            MountEvent::Started {
+                pid,
+                command_preview,
+            } => {
+                if let Some(active) = &mut self.active_mount {
+                    active.pid = pid;
+                }
+                self.push_log("info", format!("[Mount] Connected (PID {pid}): {command_preview}"), false);
+                Task::none()
+            }
+            MountEvent::Log(line) => {
+                self.push_log("info", format!("[Mount] {line}"), false);
+                Task::none()
+            }
+            MountEvent::Stopped {
+                exit_code,
+                cancelled,
+            } => {
+                let stopped = self.active_mount.take();
+                let msg = if cancelled {
+                    "Cloud drive unmounted.".to_string()
+                } else if exit_code == Some(0) {
+                    "Mount stopped cleanly.".to_string()
+                } else {
+                    format!("Mount stopped unexpectedly (Exit Code {}).", exit_code.unwrap_or(-1))
+                };
+                if !cancelled && exit_code != Some(0) {
+                    self.mount_error = Some(msg.clone());
+                }
+                self.push_log("info", format!("[Mount] {msg}"), false);
+                let save_task = self.save_history_task();
+                if self.ready_to_exit() {
+                    return Task::batch([save_task, iced::exit()]);
+                }
+                let _ = stopped;
+                save_task
+            }
+            MountEvent::FailedToStart(err) => {
+                self.active_mount = None;
+                self.mount_error = Some(err.clone());
+                self.push_log("error", format!("[Mount] {err}"), false);
+                let save_task = self.save_history_task();
+                if self.ready_to_exit() {
+                    return Task::batch([save_task, iced::exit()]);
+                }
+                save_task
             }
         }
     }
@@ -1611,10 +1808,33 @@ impl App {
         })
     }
 
+    fn save_mount_config_task(&mut self) -> Task<Message> {
+        self.mount_save_seq += 1;
+        let seq = self.mount_save_seq;
+        let cfg = self.mount_config.clone();
+        Task::perform(save_mount_config(seq, cfg), move |res| {
+            Message::MountConfigSaved(seq, res)
+        })
+    }
+
+    fn has_pending_saves(&self) -> bool {
+        self.schedule_saved_seq < self.schedule_save_seq
+            || self.history_saved_seq < self.history_save_seq
+            || self.mount_saved_seq < self.mount_save_seq
+    }
+
+    fn ready_to_exit(&self) -> bool {
+        self.pending_exit
+            && self.active_transfer.is_none()
+            && self.active_mount.is_none()
+            && !self.has_pending_saves()
+    }
+
     fn open_remote_picker(&mut self, target: RemotePickerTarget) -> Task<Message> {
         let existing_value = match target {
             RemotePickerTarget::TransferSource => self.source_input.trim(),
             RemotePickerTarget::TransferDest => self.destination_input.trim(),
+            RemotePickerTarget::MountRemote => self.mount_config.remote_path.trim(),
             RemotePickerTarget::ScheduleSource(_) => self
                 .schedule_form
                 .as_ref()
@@ -1716,6 +1936,12 @@ impl App {
 
     fn cancel_active_if_any(&self) {
         if let Some(active) = &self.active_transfer {
+            let _ = active.cancel_tx.send(true);
+        }
+    }
+
+    fn cancel_mount_if_any(&self) {
+        if let Some(active) = &self.active_mount {
             let _ = active.cancel_tx.send(true);
         }
     }
