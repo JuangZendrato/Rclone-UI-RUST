@@ -1,0 +1,216 @@
+//! Asynchronous remote and local filesystem browser for rclone.
+
+use crate::rclone::command::find_rclone_binary;
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use thiserror::Error;
+use tokio::process::Command;
+
+const BROWSER_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// One entry returned by `rclone lsjson` or local `read_dir`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct LsEntry {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default)]
+    pub mod_time: String,
+    #[serde(default)]
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Error)]
+pub enum BrowserError {
+    #[error("{0}")]
+    RcloneMissing(String),
+    #[error("Permintaan ke rclone timeout (> 20 detik). Periksa koneksi atau autentikasi remote.")]
+    Timeout,
+    #[error("Gagal menjalankan rclone: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("rclone error: {0}")]
+    RcloneFailed(String),
+    #[error("Gagal mem-parsing output JSON lsjson: {0}")]
+    Parse(#[from] serde_json::Error),
+}
+
+/// Returns true if `path` looks like an rclone remote path (e.g. `goog:` or `goog:folder`).
+pub fn is_remote_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.starts_with('/') || trimmed.starts_with("./") || trimmed.starts_with("../") {
+        return false;
+    }
+    if let Some((prefix, _)) = trimmed.split_once(':') {
+        !prefix.is_empty() && !prefix.contains('/')
+    } else {
+        false
+    }
+}
+
+/// Joins a parent path and a child directory name cleanly for both remote and local paths.
+pub fn join_path(base: &str, child: &str) -> String {
+    let trimmed_base = base.trim();
+    let trimmed_child = child.trim().trim_matches('/');
+    if is_remote_path(trimmed_base) {
+        if trimmed_base.ends_with(':') || trimmed_base.ends_with('/') {
+            format!("{trimmed_base}{trimmed_child}")
+        } else {
+            format!("{trimmed_base}/{trimmed_child}")
+        }
+    } else {
+        Path::new(trimmed_base)
+            .join(trimmed_child)
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// Computes the parent path when navigating up one level.
+pub fn parent_path(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if is_remote_path(trimmed) {
+        let (remote, rest) = trimmed.split_once(':')?;
+        let clean_rest = rest.trim_end_matches('/');
+        if clean_rest.is_empty() {
+            return None;
+        }
+        if let Some((parent, _)) = clean_rest.rsplit_once('/') {
+            Some(format!("{remote}:{parent}"))
+        } else {
+            Some(format!("{remote}:"))
+        }
+    } else {
+        Path::new(trimmed)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+}
+
+/// Lists configured rclone remotes (`rclone listremotes`).
+pub async fn list_remotes() -> Result<Vec<String>, BrowserError> {
+    let bin = find_rclone_binary().map_err(|e| BrowserError::RcloneMissing(e.to_string()))?;
+    let mut cmd = Command::new(bin);
+    cmd.arg("listremotes")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = tokio::time::timeout(BROWSER_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| BrowserError::Timeout)??;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(BrowserError::RcloneFailed(err));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let remotes = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| l.trim_end_matches(':').to_string())
+        .collect();
+    Ok(remotes)
+}
+
+/// Lists entries in a remote (`rclone lsjson --no-mimetype`) or local directory.
+pub async fn list_path(path: String) -> Result<Vec<LsEntry>, BrowserError> {
+    if is_remote_path(&path) {
+        list_remote_path(&path).await
+    } else {
+        list_local_path(PathBuf::from(&path)).await
+    }
+}
+
+async fn list_remote_path(path: &str) -> Result<Vec<LsEntry>, BrowserError> {
+    let bin = find_rclone_binary().map_err(|e| BrowserError::RcloneMissing(e.to_string()))?;
+    let mut cmd = Command::new(bin);
+    cmd.args(["lsjson", "--no-mimetype", path])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = tokio::time::timeout(BROWSER_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| BrowserError::Timeout)??;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(BrowserError::RcloneFailed(err));
+    }
+
+    let mut entries: Vec<LsEntry> = serde_json::from_slice(&output.stdout)?;
+    sort_entries(&mut entries);
+    Ok(entries)
+}
+
+async fn list_local_path(path: PathBuf) -> Result<Vec<LsEntry>, BrowserError> {
+    let mut dir = tokio::fs::read_dir(&path).await?;
+    let mut entries = Vec::new();
+    while let Some(entry) = dir.next_entry().await? {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let meta = entry.metadata().await.ok();
+        let is_dir = meta.as_ref().is_some_and(std::fs::Metadata::is_dir);
+        let size = meta
+            .as_ref()
+            .and_then(|m| i64::try_from(m.len()).ok())
+            .unwrap_or(0);
+        entries.push(LsEntry {
+            path: entry.path().to_string_lossy().into_owned(),
+            name,
+            size,
+            mod_time: String::new(),
+            is_dir,
+        });
+    }
+    sort_entries(&mut entries);
+    Ok(entries)
+}
+
+fn sort_entries(entries: &mut [LsEntry]) {
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joins_remote_and_local_paths() {
+        assert_eq!(join_path("goog:", "Backup"), "goog:Backup");
+        assert_eq!(join_path("goog:Backup", "2026"), "goog:Backup/2026");
+        assert_eq!(join_path("/home/user", "Docs"), "/home/user/Docs");
+    }
+
+    #[test]
+    fn navigates_parent_paths() {
+        assert_eq!(parent_path("goog:Backup/2026").as_deref(), Some("goog:Backup"));
+        assert_eq!(parent_path("goog:Backup").as_deref(), Some("goog:"));
+        assert_eq!(parent_path("goog:"), None);
+    }
+
+    #[test]
+    fn parses_lsjson_entries() {
+        let json = r#"[
+            {"Path":"sub","Name":"sub","Size":-1,"ModTime":"2026-11-28T00:00:00Z","IsDir":true},
+            {"Path":"file.txt","Name":"file.txt","Size":42,"ModTime":"2026-11-28T00:00:00Z","IsDir":false}
+        ]"#;
+        let entries: Vec<LsEntry> = serde_json::from_str(json).expect("valid lsjson");
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[1].size, 42);
+    }
+}
