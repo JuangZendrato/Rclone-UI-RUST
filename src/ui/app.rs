@@ -1960,10 +1960,26 @@ impl App {
 }
 
 fn default_window_settings() -> window::Settings {
+    let icon = window::icon::from_rgba(
+        include_bytes!("../../assets/icon-64.rgba").to_vec(),
+        64,
+        64,
+    )
+    .ok();
+    #[cfg(target_os = "linux")]
+    let platform_specific = window::settings::PlatformSpecific {
+        application_id: "rclone-ui-rust".to_string(),
+        ..Default::default()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let platform_specific = window::settings::PlatformSpecific::default();
+
     window::Settings {
         size: iced::Size::new(1080.0, 720.0),
         min_size: Some(iced::Size::new(820.0, 560.0)),
         exit_on_close_request: false,
+        icon,
+        platform_specific,
         ..Default::default()
     }
 }

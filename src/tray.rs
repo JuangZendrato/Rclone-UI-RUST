@@ -68,24 +68,7 @@ pub fn tray_subscription(
 }
 
 fn build_tray_icon() -> Result<Icon, String> {
-    let size = 32usize;
-    let mut rgba = Vec::with_capacity(size * size * 4);
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if (7.0..=13.5).contains(&dist) {
-                // Clean sky-blue ring
-                rgba.extend_from_slice(&[56, 189, 248, 255]);
-            } else if dist < 7.0 {
-                // Inner core
-                rgba.extend_from_slice(&[14, 165, 233, 255]);
-            } else {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-            }
-        }
-    }
-    Icon::from_rgba(rgba, size as u32, size as u32)
-        .map_err(|e| format!("Gagal membuat ikon tray: {e}"))
+    let rgba = include_bytes!("../assets/icon-64.rgba").to_vec();
+    Icon::from_rgba(rgba, 64, 64)
+        .map_err(|e| format!("Failed to build tray icon: {e}"))
 }

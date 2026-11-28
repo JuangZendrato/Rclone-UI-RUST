@@ -116,7 +116,7 @@ pub fn send_desktop_notification(title: String, body: String) {
             .appname("Rclone UI RUST")
             .summary(&title)
             .body(&body)
-            .icon("folder-sync")
+            .icon("rclone-ui-rust")
             .show();
     });
 }
