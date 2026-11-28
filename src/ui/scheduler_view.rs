@@ -1,6 +1,6 @@
 //! Tab 4: In-App Scheduler view with Local/Remote pickers and English UI.
 
-use crate::rclone::command::{mode_plain_english_hint, TransferMode};
+use crate::rclone::command::mode_plain_english_hint;
 use crate::ui::app::{App, Message, RemotePickerTarget, ScheduleForm};
 use crate::ui::theme;
 use chrono::Local;
@@ -16,10 +16,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     if app.schedule_form.is_none() {
         header = header.push(
-            button(text("+ New Schedule").size(13))
-                .on_press(Message::OpenNewScheduleForm)
-                .style(theme::button_primary)
-                .padding([7, 14]),
+            theme::with_tooltip(
+                button(text("+ New Schedule").size(13))
+                    .on_press(Message::OpenNewScheduleForm)
+                    .style(theme::button_primary)
+                    .padding([7, 14]),
+                "Create a recurring automatic sync schedule.",
+            ),
         );
     }
 
@@ -87,26 +90,34 @@ pub fn view(app: &App) -> Element<'_, Message> {
                         .size(12)
                         .color(theme::TEXT_MUTED),
                     row![
-                        button(text(if job.enabled { "Pause" } else { "Enable" }).size(12))
-                            .on_press(Message::ToggleSchedule(job.id))
-                            .style(theme::button_secondary)
-                            .padding([5, 10]),
-                        button(text("Run Now").size(12))
-                            .on_press(Message::RunScheduleNow(job.id))
-                            .style(if job.mode.is_destructive() {
-                                theme::button_danger
-                            } else {
-                                theme::button_primary
-                            })
-                            .padding([5, 10]),
-                        button(text("Edit").size(12))
-                            .on_press(Message::OpenEditScheduleForm(job.id))
-                            .style(theme::button_secondary)
-                            .padding([5, 10]),
-                        button(text("Delete").size(12))
-                            .on_press(Message::DeleteSchedule(job.id))
-                            .style(theme::button_danger)
-                            .padding([5, 10]),
+                        theme::with_tooltip(
+                            button(text(if job.enabled { "Pause" } else { "Enable" }).size(12))
+                                .on_press(Message::ToggleSchedule(job.id))
+                                .style(theme::button_secondary)
+                                .padding([5, 10]),
+                            "Pause or resume this automatic schedule.",
+                        ),
+                        theme::with_tooltip(
+                            button(text("Run Now").size(12))
+                                .on_press(Message::RunScheduleNow(job.id))
+                                .style(theme::button_danger)
+                                .padding([5, 10]),
+                            "Run this scheduled sync immediately (asks for confirmation first).",
+                        ),
+                        theme::with_tooltip(
+                            button(text("Edit").size(12))
+                                .on_press(Message::OpenEditScheduleForm(job.id))
+                                .style(theme::button_secondary)
+                                .padding([5, 10]),
+                            "Change folders, timing, or rename detection for this schedule.",
+                        ),
+                        theme::with_tooltip(
+                            button(text("Delete").size(12))
+                                .on_press(Message::DeleteSchedule(job.id))
+                                .style(theme::button_danger)
+                                .padding([5, 10]),
+                            "Permanently remove this schedule.",
+                        ),
                     ]
                     .spacing(8),
                 ]
@@ -134,21 +145,6 @@ fn view_form(form_seq: u64, form: &ScheduleForm) -> Element<'_, Message> {
         "Edit Schedule"
     } else {
         "New Schedule"
-    };
-
-    let mode_btn = |mode: TransferMode, label: &'static str| {
-        button(text(label).size(12))
-            .on_press(Message::ScheduleFormMode(mode))
-            .style(if form.mode == mode {
-                if mode.is_destructive() {
-                    theme::button_danger
-                } else {
-                    theme::button_primary
-                }
-            } else {
-                theme::button_secondary
-            })
-            .padding([5, 10])
     };
 
     let cadence_row: Element<'_, Message> = if form.is_daily {
@@ -220,26 +216,35 @@ fn view_form(form_seq: u64, form: &ScheduleForm) -> Element<'_, Message> {
         .align_y(Alignment::Center),
         row![
             text("Mode:").size(13),
-            mode_btn(TransferMode::Copy, "Copy"),
-            mode_btn(TransferMode::Move, "Move"),
-            mode_btn(TransferMode::Sync, "Sync"),
+            theme::with_tooltip(
+                container(text(form.mode.label()).size(12))
+                    .padding([5, 10])
+                    .style(theme::subtle_box_style),
+                "Sync makes Destination match Source exactly: uploads new/changed files and deletes extra files in Destination.",
+            ),
             iced::widget::horizontal_space(),
-            button(text("Interval").size(12))
-                .on_press(Message::ScheduleFormKind(false))
-                .style(if !form.is_daily {
-                    theme::button_primary
-                } else {
-                    theme::button_secondary
-                })
-                .padding([5, 10]),
-            button(text("Daily").size(12))
-                .on_press(Message::ScheduleFormKind(true))
-                .style(if form.is_daily {
-                    theme::button_primary
-                } else {
-                    theme::button_secondary
-                })
-                .padding([5, 10]),
+            theme::with_tooltip(
+                button(text("Interval").size(12))
+                    .on_press(Message::ScheduleFormKind(false))
+                    .style(if !form.is_daily {
+                        theme::button_primary
+                    } else {
+                        theme::button_secondary
+                    })
+                    .padding([5, 10]),
+                "Repeat every N minutes while the app is running.",
+            ),
+            theme::with_tooltip(
+                button(text("Daily").size(12))
+                    .on_press(Message::ScheduleFormKind(true))
+                    .style(if form.is_daily {
+                        theme::button_primary
+                    } else {
+                        theme::button_secondary
+                    })
+                    .padding([5, 10]),
+                "Run once a day at a specific local time.",
+            ),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
@@ -247,14 +252,15 @@ fn view_form(form_seq: u64, form: &ScheduleForm) -> Element<'_, Message> {
     ]
     .spacing(8);
 
-    if form.mode == TransferMode::Sync {
-        col = col.push(
+    col = col.push(
+        theme::with_tooltip(
             checkbox("Detect renamed files (--track-renames)", form.track_renames)
                 .on_toggle(Message::ScheduleFormTrackRenames)
                 .size(16)
                 .text_size(12),
-        );
-    }
+            "When you rename or move a file locally, rclone renames it on the cloud instead of re-uploading it.",
+        ),
+    );
 
     col = col.push(
         container(

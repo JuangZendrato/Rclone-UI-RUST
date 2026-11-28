@@ -2,7 +2,7 @@
 //! destructive confirmation modal, and inline Cloud Remote Folder Picker modal.
 
 use crate::rclone::browser;
-use crate::rclone::command::{mode_plain_english_hint, TransferMode, TransferRequest};
+use crate::rclone::command::{mode_plain_english_hint, TransferRequest};
 use crate::ui::app::{
     format_bytes, format_eta, App, ConfirmAction, ConfirmModal, Message, RemotePickerModal,
     RemotePickerTarget, Tab,
@@ -20,14 +20,20 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .on_input(Message::SourceChanged)
             .padding(8)
             .width(Length::Fill),
-        button(text("Local Folder").size(13))
-            .on_press(Message::PickSourceFolder)
-            .style(theme::button_secondary)
-            .padding([8, 12]),
-        button(text("Cloud Remote").size(13))
-            .on_press(Message::OpenRemotePicker(RemotePickerTarget::TransferSource))
-            .style(theme::button_secondary)
-            .padding([8, 12]),
+        theme::with_tooltip(
+            button(text("Local Folder").size(13))
+                .on_press(Message::PickSourceFolder)
+                .style(theme::button_secondary)
+                .padding([8, 12]),
+            "Pick a folder on this computer as the Source.",
+        ),
+        theme::with_tooltip(
+            button(text("Cloud Remote").size(13))
+                .on_press(Message::OpenRemotePicker(RemotePickerTarget::TransferSource))
+                .style(theme::button_secondary)
+                .padding([8, 12]),
+            "Browse and pick a folder on your Cloud Remote (e.g. Google Drive).",
+        ),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -38,39 +44,32 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .on_input(Message::DestinationChanged)
             .padding(8)
             .width(Length::Fill),
-        button(text("Local Folder").size(13))
-            .on_press(Message::PickDestinationFolder)
-            .style(theme::button_secondary)
-            .padding([8, 12]),
-        button(text("Cloud Remote").size(13))
-            .on_press(Message::OpenRemotePicker(RemotePickerTarget::TransferDest))
-            .style(theme::button_secondary)
-            .padding([8, 12]),
+        theme::with_tooltip(
+            button(text("Local Folder").size(13))
+                .on_press(Message::PickDestinationFolder)
+                .style(theme::button_secondary)
+                .padding([8, 12]),
+            "Pick a folder on this computer as the Destination.",
+        ),
+        theme::with_tooltip(
+            button(text("Cloud Remote").size(13))
+                .on_press(Message::OpenRemotePicker(RemotePickerTarget::TransferDest))
+                .style(theme::button_secondary)
+                .padding([8, 12]),
+            "Browse and pick (or create) a folder on your Cloud Remote.",
+        ),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
 
-    let mode_btn = |mode: TransferMode| {
-        let selected = app.mode == mode;
-        let btn = button(text(mode.label()).size(13))
-            .on_press(Message::ModeSelected(mode))
-            .padding([8, 14]);
-        if selected {
-            if mode.is_destructive() {
-                btn.style(theme::button_danger)
-            } else {
-                btn.style(theme::button_primary)
-            }
-        } else {
-            btn.style(theme::button_secondary)
-        }
-    };
-
     let mode_row = row![
         text("Mode:").width(110).size(14),
-        mode_btn(TransferMode::Copy),
-        mode_btn(TransferMode::Move),
-        mode_btn(TransferMode::Sync),
+        theme::with_tooltip(
+            container(text(app.mode.label()).size(13))
+                .padding([7, 14])
+                .style(theme::card_style),
+            "Sync makes Destination match Source exactly: uploads new/changed files and deletes extra files in Destination.",
+        ),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -90,10 +89,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     let swap_row = row![
         iced::widget::Space::with_width(118),
-        button(text("Swap Source <-> Destination").size(12))
-            .on_press_maybe(can_swap.then_some(Message::SwapPaths))
-            .style(theme::button_secondary)
-            .padding([5, 12]),
+        theme::with_tooltip(
+            button(text("Swap Source <-> Destination").size(12))
+                .on_press_maybe(can_swap.then_some(Message::SwapPaths))
+                .style(theme::button_secondary)
+                .padding([5, 12]),
+            "Flip Source and Destination paths (useful when switching between backup and restore).",
+        ),
     ]
     .align_y(Alignment::Center);
 
@@ -108,10 +110,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .size(13)
                 .color(theme::TEXT_MUTED)
                 .width(Length::Fill),
-            button(text(toggle_label).size(12))
-                .on_press(Message::ToggleRawCommand)
-                .style(theme::button_secondary)
-                .padding([4, 10]),
+            theme::with_tooltip(
+                button(text(toggle_label).size(12))
+                    .on_press(Message::ToggleRawCommand)
+                    .style(theme::button_secondary)
+                    .padding([4, 10]),
+                "Show or hide the exact rclone terminal command that will run.",
+            ),
         ]
         .spacing(12)
         .align_y(Alignment::Center),
@@ -132,19 +137,21 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .width(Length::Fill)
         .style(theme::subtle_box_style);
 
-    let dry_run_btn = button(text("Test (Dry-Run)").size(14))
-        .on_press_maybe(can_start.then_some(Message::RequestDryRun))
-        .style(theme::button_secondary)
-        .padding([10, 18]);
+    let dry_run_btn = theme::with_tooltip(
+        button(text("Test (Dry-Run)").size(14))
+            .on_press_maybe(can_start.then_some(Message::RequestDryRun))
+            .style(theme::button_secondary)
+            .padding([10, 18]),
+        "Safe simulation: previews which files would be copied, renamed, or deleted without changing anything.",
+    );
 
-    let run_btn = button(text("Run Now").size(14))
-        .on_press_maybe(can_start.then_some(Message::RequestRun))
-        .style(if app.mode.is_destructive() {
-            theme::button_danger
-        } else {
-            theme::button_primary
-        })
-        .padding([10, 18]);
+    let run_btn = theme::with_tooltip(
+        button(text("Run Now").size(14))
+            .on_press_maybe(can_start.then_some(Message::RequestRun))
+            .style(theme::button_danger)
+            .padding([10, 18]),
+        "Start syncing real files now. You will see a confirmation step before anything is modified.",
+    );
 
     let mut action_row = row![dry_run_btn, run_btn]
         .spacing(12)
@@ -158,7 +165,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     }
 
     let mut content = column![
-        text("Transfer & Sync").size(20),
+        text("Sync Folders").size(20),
         source_row,
         swap_row,
         dest_row,
@@ -166,23 +173,18 @@ pub fn view(app: &App) -> Element<'_, Message> {
     ]
     .spacing(12);
 
-    if app.mode == TransferMode::Sync {
-        content = content.push(
-            row![
-                iced::widget::Space::with_width(118),
-                column![
-                    checkbox("Detect renamed files (--track-renames)", app.track_renames)
-                        .on_toggle(Message::ToggleTrackRenames)
-                        .size(16)
-                        .text_size(13),
-                    text("Renames moved or renamed files on the cloud instead of re-uploading them.")
-                        .size(12)
-                        .color(theme::TEXT_MUTED),
-                ]
-                .spacing(3),
-            ],
-        );
-    }
+    content = content.push(
+        row![
+            iced::widget::Space::with_width(118),
+            theme::with_tooltip(
+                checkbox("Detect renamed files (--track-renames)", app.track_renames)
+                    .on_toggle(Message::ToggleTrackRenames)
+                    .size(16)
+                    .text_size(13),
+                "When you rename or move a file locally, rclone renames it on the cloud instead of re-uploading it.",
+            ),
+        ],
+    );
 
     content = content.push(summary_box).push(action_row);
 
@@ -334,15 +336,8 @@ pub fn view_confirm_modal(modal: &ConfirmModal) -> Element<'_, Message> {
         ConfirmAction::SaveSchedule { .. } => ("Confirm Destructive Schedule", "Save Schedule"),
     };
 
-    let mode_warning = match modal.request.mode {
-        TransferMode::Move => {
-            "Move will transfer files to Destination and DELETE the originals from Source."
-        }
-        TransferMode::Sync => {
-            "Sync will mirror Source to Destination and DELETE extra files in Destination."
-        }
-        TransferMode::Copy => "",
-    };
+    let mode_warning =
+        "Sync will mirror Source to Destination and DELETE extra files in Destination.";
 
     let mut card = column![
         text(title).size(20),
@@ -360,14 +355,8 @@ pub fn view_confirm_modal(modal: &ConfirmModal) -> Element<'_, Message> {
     .spacing(12);
 
     if modal.bare_remote_warning {
-        let root_warn = match modal.request.mode {
-            TransferMode::Move => {
-                "WARNING: Source is a bare remote root (e.g. 'goog:')! Move will transfer and DELETE all files from the root of that cloud drive."
-            }
-            _ => {
-                "WARNING: Destination is a bare remote root (e.g. 'goog:')! Sync can delete existing files at the root of your cloud drive."
-            }
-        };
+        let root_warn =
+            "WARNING: Destination is a bare remote root (e.g. 'goog:')! Sync can delete existing files at the root of your cloud drive.";
         card = card.push(
             container(text(root_warn).size(13))
                 .padding(12)

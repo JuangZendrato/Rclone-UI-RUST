@@ -127,7 +127,7 @@ impl Default for ScheduleForm {
             name: String::new(),
             source: String::new(),
             destination: String::new(),
-            mode: TransferMode::Copy,
+            mode: TransferMode::Sync,
             track_renames: false,
             is_daily: false,
             interval_minutes: "60".to_string(),
@@ -203,7 +203,6 @@ pub enum Message {
     SourceChanged(String),
     DestinationChanged(String),
     SwapPaths,
-    ModeSelected(TransferMode),
     ToggleTrackRenames(bool),
     PickSourceFolder,
     PickDestinationFolder,
@@ -267,7 +266,6 @@ pub enum Message {
     ScheduleFormName(String),
     ScheduleFormSource(String),
     ScheduleFormDestination(String),
-    ScheduleFormMode(TransferMode),
     ScheduleFormTrackRenames(bool),
     ScheduleFormKind(bool),
     ScheduleFormInterval(String),
@@ -310,7 +308,7 @@ impl App {
             tray_ids,
             source_input: String::new(),
             destination_input: String::new(),
-            mode: TransferMode::Copy,
+            mode: TransferMode::Sync,
             track_renames: false,
             show_raw_command: false,
             transfer_error: None,
@@ -474,10 +472,6 @@ impl App {
             Message::SwapPaths => {
                 std::mem::swap(&mut self.source_input, &mut self.destination_input);
                 self.transfer_error = None;
-                Task::none()
-            }
-            Message::ModeSelected(m) => {
-                self.mode = m;
                 Task::none()
             }
             Message::ToggleTrackRenames(enabled) => {
@@ -995,12 +989,6 @@ impl App {
                 }
                 Task::none()
             }
-            Message::ScheduleFormMode(m) => {
-                if let Some(f) = &mut self.schedule_form {
-                    f.mode = m;
-                }
-                Task::none()
-            }
             Message::ScheduleFormTrackRenames(enabled) => {
                 if let Some(f) = &mut self.schedule_form {
                     f.track_renames = enabled;
@@ -1141,10 +1129,13 @@ impl App {
                     },
                     ..Default::default()
                 }),
-                button(text("Stop").size(13))
-                    .on_press(Message::StopActiveTransfer)
-                    .style(theme::button_danger)
-                    .padding([6, 12]),
+                theme::with_tooltip(
+                    button(text("Stop").size(13))
+                        .on_press(Message::StopActiveTransfer)
+                        .style(theme::button_danger)
+                        .padding([6, 12]),
+                    "Safely stop the running rclone process (sends SIGTERM first).",
+                ),
             ]
             .spacing(8)
             .align_y(Alignment::Center)

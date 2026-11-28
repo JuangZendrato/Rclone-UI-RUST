@@ -4,14 +4,11 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use thiserror::Error;
 
-/// Supported rclone transfer modes.
+/// Supported rclone transfer mode (`Sync`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransferMode {
-    /// Copies files from source to destination without deleting anything.
-    Copy,
-    /// Moves files from source to destination, deleting source files after verified transfer.
-    Move,
     /// Mirrors source to destination, deleting extra files at destination.
+    #[serde(other)]
     Sync,
 }
 
@@ -19,36 +16,26 @@ impl TransferMode {
     /// Returns the rclone CLI subcommand name.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Copy => "copy",
-            Self::Move => "move",
             Self::Sync => "sync",
         }
     }
 
-    /// Returns a clear English label for UI display.
+    /// Returns a clean label for UI display (hover tooltip provides full details).
     pub fn label(self) -> &'static str {
         match self {
-            Self::Copy => "Copy (Keep Both)",
-            Self::Move => "Move (Delete Source)",
-            Self::Sync => "Sync (Mirror Source)",
+            Self::Sync => "Sync",
         }
     }
 
     /// Returns true if the mode can delete files (requires explicit confirmation).
     pub fn is_destructive(self) -> bool {
-        matches!(self, Self::Move | Self::Sync)
+        matches!(self, Self::Sync)
     }
 }
 
 /// Returns a plain-English explanation of what the selected transfer mode does.
 pub fn mode_plain_english_hint(mode: TransferMode) -> &'static str {
     match mode {
-        TransferMode::Copy => {
-            "Copies files from Source to Destination. Existing files are kept safe and nothing is deleted."
-        }
-        TransferMode::Move => {
-            "Transfers files to Destination, then deletes the original files from Source after verification."
-        }
         TransferMode::Sync => {
             "Makes Destination match Source exactly. Extra files in Destination that are not in Source will be deleted."
         }
@@ -56,10 +43,8 @@ pub fn mode_plain_english_hint(mode: TransferMode) -> &'static str {
 }
 
 /// Returns true when a destructive transfer targets a bare remote root (`goog:` or `goog:/`).
-pub fn is_destructive_bare_root(mode: TransferMode, source: &str, destination: &str) -> bool {
+pub fn is_destructive_bare_root(mode: TransferMode, _source: &str, destination: &str) -> bool {
     match mode {
-        TransferMode::Copy => false,
-        TransferMode::Move => is_bare_remote_root(source),
         TransferMode::Sync => is_bare_remote_root(destination),
     }
 }
@@ -173,18 +158,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_copy_args_without_dry_run() {
+    fn builds_sync_args_without_dry_run() {
         let req = TransferRequest {
             source: "/home/user/My Docs".to_string(),
             destination: "goog:Backup/My Docs".to_string(),
-            mode: TransferMode::Copy,
+            mode: TransferMode::Sync,
             dry_run: false,
-            track_renames: true,
+            track_renames: false,
         };
         assert_eq!(
             req.build_args(),
             vec![
-                "copy",
+                "sync",
                 "--use-json-log",
                 "--stats",
                 "1s",
@@ -196,7 +181,7 @@ mod tests {
         );
         assert_eq!(
             req.preview_string(),
-            "rclone copy --use-json-log --stats 1s -v -- '/home/user/My Docs' 'goog:Backup/My Docs'"
+            "rclone sync --use-json-log --stats 1s -v -- '/home/user/My Docs' 'goog:Backup/My Docs'"
         );
     }
 
@@ -223,8 +208,6 @@ mod tests {
         assert!(!is_bare_remote_root("/home/user/folder"));
         assert!(is_destructive_bare_root(TransferMode::Sync, "/local", "goog:"));
         assert!(!is_destructive_bare_root(TransferMode::Sync, "goog:", "/local"));
-        assert!(is_destructive_bare_root(TransferMode::Move, "goog:", "/local"));
-        assert!(!is_destructive_bare_root(TransferMode::Copy, "goog:", "goog:"));
     }
 
     #[test]
@@ -232,7 +215,7 @@ mod tests {
         let empty = TransferRequest {
             source: "  ".to_string(),
             destination: "goog:test".to_string(),
-            mode: TransferMode::Copy,
+            mode: TransferMode::Sync,
             dry_run: false,
             track_renames: false,
         };

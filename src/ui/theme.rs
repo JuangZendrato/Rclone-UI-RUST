@@ -1,7 +1,7 @@
 //! Calm, minimalist dark theme (`#1e1e2e` / `#262637` / `#3daee9`) for Rclone UI RUST.
 
-use iced::widget::{button, container};
-use iced::{Background, Border, Color, Theme};
+use iced::widget::{button, container, text, tooltip};
+use iced::{Background, Border, Color, Element, Theme};
 use std::sync::LazyLock;
 
 pub const BG_WINDOW: Color = Color::from_rgb(0.118, 0.118, 0.180); // #1e1e2e
@@ -135,4 +135,21 @@ pub fn button_secondary(_theme: &Theme, status: button::Status) -> button::Style
         },
         ..Default::default()
     }
+}
+
+/// Wraps any widget with a calm dark hover tooltip so everyday users understand every button.
+pub fn with_tooltip<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    tip: &'a str,
+) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(text(tip).size(12).color(TEXT_PRIMARY))
+            .padding([6, 10])
+            .max_width(340)
+            .style(card_style),
+        tooltip::Position::Bottom,
+    )
+    .gap(6)
+    .into()
 }

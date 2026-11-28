@@ -60,47 +60,65 @@ pub fn view(app: &App) -> Element<'_, Message> {
     };
 
     let nav_bar = row![
-        button(text("Up").size(13))
-            .on_press(Message::NavigateUp)
-            .style(theme::button_secondary)
-            .padding([6, 12]),
+        theme::with_tooltip(
+            button(text("Up").size(13))
+                .on_press(Message::NavigateUp)
+                .style(theme::button_secondary)
+                .padding([6, 12]),
+            "Go up to the parent folder.",
+        ),
         text_input("Path...", &app.browser_path)
             .on_input(Message::BrowserPathChanged)
             .on_submit(Message::NavigateTo(app.browser_path.clone()))
             .padding(7)
             .width(Length::Fill),
-        button(text("Open").size(13))
-            .on_press(Message::NavigateTo(app.browser_path.clone()))
-            .style(theme::button_primary)
-            .padding([6, 12]),
-        button(text("Refresh").size(13))
-            .on_press(Message::RefreshBrowser)
-            .style(theme::button_secondary)
-            .padding([6, 12]),
-        button(text(hidden_label).size(12))
-            .on_press(Message::ToggleShowHiddenFiles)
-            .style(if app.show_hidden_files {
-                theme::button_primary
-            } else {
-                theme::button_secondary
-            })
-            .padding([6, 10]),
+        theme::with_tooltip(
+            button(text("Open").size(13))
+                .on_press(Message::NavigateTo(app.browser_path.clone()))
+                .style(theme::button_primary)
+                .padding([6, 12]),
+            "Open the folder path typed in the address box.",
+        ),
+        theme::with_tooltip(
+            button(text("Refresh").size(13))
+                .on_press(Message::RefreshBrowser)
+                .style(theme::button_secondary)
+                .padding([6, 12]),
+            "Reload this folder's contents from disk or cloud.",
+        ),
+        theme::with_tooltip(
+            button(text(hidden_label).size(12))
+                .on_press(Message::ToggleShowHiddenFiles)
+                .style(if app.show_hidden_files {
+                    theme::button_primary
+                } else {
+                    theme::button_secondary
+                })
+                .padding([6, 10]),
+            "Show or hide hidden files and folders starting with a dot (.).",
+        ),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
 
     let is_loading = matches!(app.browser_state, BrowserLoadState::Loading);
     let quick_assign = row![
-        button(text("Set as Source").size(12))
-            .on_press_maybe((!is_loading).then(|| Message::UseAsSource(app.browser_loaded_path.clone())))
-            .style(theme::button_primary)
-            .padding([5, 10]),
-        button(text("Set as Destination").size(12))
-            .on_press_maybe(
-                (!is_loading).then(|| Message::UseAsDestination(app.browser_loaded_path.clone()))
-            )
-            .style(theme::button_secondary)
-            .padding([5, 10]),
+        theme::with_tooltip(
+            button(text("Set as Source").size(12))
+                .on_press_maybe((!is_loading).then(|| Message::UseAsSource(app.browser_loaded_path.clone())))
+                .style(theme::button_primary)
+                .padding([5, 10]),
+            "Use the currently open folder as the Source on the Transfer tab.",
+        ),
+        theme::with_tooltip(
+            button(text("Set as Destination").size(12))
+                .on_press_maybe(
+                    (!is_loading).then(|| Message::UseAsDestination(app.browser_loaded_path.clone()))
+                )
+                .style(theme::button_secondary)
+                .padding([5, 10]),
+            "Use the currently open folder as the Destination on the Transfer tab.",
+        ),
     ]
     .spacing(8);
 

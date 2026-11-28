@@ -94,14 +94,20 @@ pub fn view(app: &App) -> Element<'_, Message> {
         filter_btn("Transfers / Info", LogFilter::TransfersOnly),
         filter_btn("Errors / Warnings", LogFilter::ErrorsOnly),
         iced::widget::horizontal_space(),
-        button(text("Copy Logs").size(12))
-            .on_press_maybe((!app.logs.is_empty()).then_some(Message::CopyLogsToClipboard))
-            .style(theme::button_secondary)
-            .padding([5, 10]),
-        button(text("Clear").size(12))
-            .on_press_maybe((!app.logs.is_empty()).then_some(Message::ClearLogs))
-            .style(theme::button_secondary)
-            .padding([5, 10]),
+        theme::with_tooltip(
+            button(text("Copy Logs").size(12))
+                .on_press_maybe((!app.logs.is_empty()).then_some(Message::CopyLogsToClipboard))
+                .style(theme::button_secondary)
+                .padding([5, 10]),
+            "Copy all session logs to the clipboard.",
+        ),
+        theme::with_tooltip(
+            button(text("Clear").size(12))
+                .on_press_maybe((!app.logs.is_empty()).then_some(Message::ClearLogs))
+                .style(theme::button_secondary)
+                .padding([5, 10]),
+            "Clear all saved session logs from the viewer and history.",
+        ),
     ]
     .spacing(8)
     .align_y(Alignment::Center);

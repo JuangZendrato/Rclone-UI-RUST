@@ -250,14 +250,14 @@ mod tests {
             "Backup Harian".to_string(),
             "/home/user/Docs".to_string(),
             "goog:Docs".to_string(),
-            TransferMode::Copy,
+            TransferMode::Sync,
             ScheduleKind::Interval { minutes: 30 },
             now,
         );
         let json = serde_json::to_string(&job).expect("serialize job");
         let parsed: ScheduledJob = serde_json::from_str(&json).expect("deserialize job");
         assert_eq!(parsed.name, "Backup Harian");
-        assert_eq!(parsed.mode, TransferMode::Copy);
+        assert_eq!(parsed.mode, TransferMode::Sync);
         assert!(parsed.next_run.is_some());
     }
 
