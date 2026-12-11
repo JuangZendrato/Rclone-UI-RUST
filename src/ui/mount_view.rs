@@ -1,58 +1,109 @@
-//! Tab: Cloud Drive Mount view (`rclone mount`) with locked inputs while mounted.
+//! Tab: Cloud Drive Mount view (`rclone mount`) styled consistently with the BiSync tab.
 
-use crate::rclone::mount::mount_preview_string;
-use crate::ui::app::{App, Message, RemotePickerTarget};
-use crate::ui::theme;
+use crate::ui::app::{short_folder_name, App, Message, RemotePickerTarget};
+use crate::ui::{monitor_view, theme};
 use iced::widget::{button, checkbox, column, container, row, scrollable, text, text_input};
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Background, Border, Color, Element, Length};
+
+fn mount_card_title(remote_path: &str, mount_point: &str) -> String {
+    let remote = remote_path.trim();
+    let local = mount_point.trim();
+    if remote.is_empty() || local.is_empty() {
+        "Mount Cloud Drive".to_string()
+    } else {
+        format!("Mount {remote} -> {}", short_folder_name(local, local))
+    }
+}
+
+fn mount_path_bar<'a>(
+    placeholder: &'static str,
+    value: &'a str,
+    locked: bool,
+    icon_bytes: &'static [u8],
+    tooltip: &'static str,
+    on_input: fn(String) -> Message,
+    on_pick: Message,
+) -> Element<'a, Message> {
+    let input = text_input(placeholder, value)
+        .on_input_maybe((!locked).then_some(on_input))
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(|_t, status| text_input::Style {
+            background: Background::Color(Color::TRANSPARENT),
+            border: Border::default(),
+            icon: theme::TEXT_MUTED,
+            placeholder: theme::TEXT_MUTED,
+            value: if matches!(status, text_input::Status::Disabled) {
+                theme::TEXT_MUTED
+            } else {
+                theme::TEXT_PRIMARY
+            },
+            selection: theme::ACCENT_PRIMARY,
+        });
+
+    let icon_btn = theme::with_tooltip(
+        button(theme::icon_svg(icon_bytes, 16.0, locked))
+            .on_press_maybe((!locked).then_some(on_pick))
+            .style(theme::icon_button)
+            .padding([6, 8]),
+        if locked {
+            "Locked while Cloud Drive is mounted."
+        } else {
+            tooltip
+        },
+    );
+
+    container(
+        row![input, icon_btn]
+            .spacing(4)
+            .align_y(Alignment::Center),
+    )
+    .padding([2, 4])
+    .width(Length::Fill)
+    .style(theme::subtle_box_style)
+    .into()
+}
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let is_mounted = app.active_mount.is_some();
 
-    let remote_input = text_input("e.g. gdrive:", &app.mount_config.remote_path).padding(8).width(Length::Fill);
-    let remote_input = if is_mounted {
-        remote_input
-    } else {
-        remote_input.on_input(Message::MountRemoteChanged)
-    };
+    let title = mount_card_title(&app.mount_config.remote_path, &app.mount_config.mount_point);
+    let mut header_row = row![text(title).size(16).color(theme::TEXT_PRIMARY)]
+        .spacing(10)
+        .align_y(Alignment::Center);
+    if is_mounted {
+        header_row = header_row.push(
+            container(text("Connected").size(11))
+                .padding([2, 8])
+                .style(theme::colored_badge_style(
+                    Color::from_rgb(0.11, 0.25, 0.17),
+                    theme::ACCENT_SUCCESS,
+                    Color::from_rgb(0.72, 0.96, 0.80),
+                )),
+        );
+    }
 
-    let remote_row = row![
-        text("Cloud Remote:").width(120).size(14),
-        remote_input,
-        theme::with_tooltip(
-            button(text("Browse Cloud").size(13))
-                .on_press_maybe((!is_mounted).then_some(Message::OpenRemotePicker(RemotePickerTarget::MountRemote)))
-                .style(theme::button_secondary)
-                .padding([8, 12]),
-            "Choose which cloud drive or folder to mount.",
-        ),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+    let remote_bar = mount_path_bar(
+        "Cloud Remote (e.g. gdrive:)",
+        &app.mount_config.remote_path,
+        is_mounted,
+        theme::CLOUD_SVG,
+        "Choose which cloud drive or folder to mount.",
+        Message::MountRemoteChanged,
+        Message::OpenRemotePicker(RemotePickerTarget::MountRemote),
+    );
 
-    let mount_input = text_input("e.g. /home/user/My Drive", &app.mount_config.mount_point).padding(8).width(Length::Fill);
-    let mount_input = if is_mounted {
-        mount_input
-    } else {
-        mount_input.on_input(Message::MountPointChanged)
-    };
+    let mount_point_bar = mount_path_bar(
+        "Mount Folder (e.g. /home/user/My Drive)",
+        &app.mount_config.mount_point,
+        is_mounted,
+        theme::FOLDER_SVG,
+        "Choose an empty local folder on your computer where the cloud drive will appear.",
+        Message::MountPointChanged,
+        Message::PickMountPointFolder,
+    );
 
-    let mount_point_row = row![
-        text("Mount Folder:").width(120).size(14),
-        mount_input,
-        theme::with_tooltip(
-            button(text("Local Folder").size(13))
-                .on_press_maybe((!is_mounted).then_some(Message::PickMountPointFolder))
-                .style(theme::button_secondary)
-                .padding([8, 12]),
-            "Choose an empty local folder on your computer where the cloud drive will appear.",
-        ),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    let auto_mount_row = row![
-        iced::widget::Space::with_width(128),
+    let auto_mount_row = container(
         theme::with_tooltip(
             checkbox("Connect automatically when app opens", app.mount_config.auto_mount)
                 .on_toggle(Message::ToggleAutoMount)
@@ -60,96 +111,81 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .text_size(13),
             "Automatically connect this cloud drive when the app opens.",
         ),
-    ];
-
-    let toggle_label = if app.show_mount_command {
-        "Hide Command"
-    } else {
-        "Show Command"
-    };
-    let mut info_col = column![
-        row![
-            text("Access your cloud files directly in your file manager without storing duplicate copies on your PC.")
-                .size(13)
-                .color(theme::TEXT_MUTED)
-                .width(Length::Fill),
-            theme::with_tooltip(
-                button(text(toggle_label).size(12))
-                    .on_press(Message::ToggleMountCommand)
-                    .style(theme::button_secondary)
-                    .padding([4, 10]),
-                "Show or hide the exact mount command.",
-            ),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    ]
-    .spacing(6);
-
-    if app.show_mount_command {
-        info_col = info_col.push(
-            text(mount_preview_string(
-                &app.mount_config.remote_path,
-                &app.mount_config.mount_point,
-            ))
-            .size(12)
-            .font(iced::Font::MONOSPACE)
-            .color(theme::TEXT_PRIMARY),
-        );
-    }
-
-    let info_box = container(info_col)
-        .padding(12)
-        .width(Length::Fill)
-        .style(theme::subtle_box_style);
+    )
+    .width(Length::Fill)
+    .center_x(Length::Fill);
 
     let can_mount = !is_mounted
         && !app.mount_config.remote_path.trim().is_empty()
         && !app.mount_config.mount_point.trim().is_empty();
 
-    let mount_btn: Element<'_, Message> = if is_mounted {
-        theme::with_tooltip(
-            button(text("Unmount").size(14))
+    let action_bar: Element<'_, Message> = if is_mounted {
+        row![
+            theme::with_tooltip(
+                button(
+                    container(text("Unmount").size(14))
+                        .width(Length::Fill)
+                        .center_x(Length::Fill),
+                )
                 .on_press(Message::StopMount)
+                .style(theme::button_danger_subtle)
+                .width(Length::Fill)
+                .padding([10, 16]),
+                "Safely disconnect the mounted cloud drive from your local folder.",
+            ),
+            theme::with_tooltip(
+                button(
+                    container(text("Open Folder").size(14))
+                        .width(Length::Fill)
+                        .center_x(Length::Fill),
+                )
+                .on_press(Message::OpenMountedFolder)
                 .style(theme::button_secondary)
-                .padding([10, 18]),
-            "Safely disconnect the mounted cloud drive from your local folder.",
-        )
+                .width(Length::Fill)
+                .padding([10, 16]),
+                "Open the mounted folder in your file manager.",
+            ),
+        ]
+        .spacing(10)
+        .width(Length::Fill)
+        .into()
     } else {
         theme::with_tooltip(
-            button(text("Mount").size(14))
-                .on_press_maybe(can_mount.then_some(Message::StartMount))
-                .style(theme::button_primary)
-                .padding([10, 18]),
+            button(
+                container(text("Mount").size(14))
+                    .width(Length::Fill)
+                    .center_x(Length::Fill),
+            )
+            .on_press_maybe(can_mount.then_some(Message::StartMount))
+            .style(theme::button_primary)
+            .width(Length::Fill)
+            .padding([10, 16]),
             "Connect your cloud drive to the local Mount Folder so you can browse and open files.",
         )
     };
 
-    let open_btn = theme::with_tooltip(
-        button(text("Open Folder").size(14))
-            .on_press_maybe(is_mounted.then_some(Message::OpenMountedFolder))
-            .style(theme::button_secondary)
-            .padding([10, 18]),
-        "Open the mounted folder in your file manager.",
-    );
-
     let form_card = container(
-        column![
-            remote_row,
-            mount_point_row,
-            auto_mount_row,
-            info_box,
-            row![mount_btn, open_btn]
-                .spacing(12)
-                .align_y(Alignment::Center),
-        ]
-        .spacing(12),
+        container(
+            column![
+                container(header_row)
+                    .width(Length::Fill)
+                    .center_x(Length::Fill),
+                remote_bar,
+                mount_point_bar,
+                auto_mount_row,
+                action_bar,
+            ]
+            .spacing(10),
+        )
+        .padding(16)
+        .max_width(820)
+        .width(Length::Fill)
+        .style(theme::card_style),
     )
-    .padding(16)
     .width(Length::Fill)
-    .style(theme::card_style);
+    .center_x(Length::Fill);
 
-    let mut content = column![text("Mount Cloud Drive").size(20), form_card].spacing(14);
+    let mut content = column![form_card].spacing(14);
 
     if let Some(err) = &app.mount_error {
         content = content.push(
@@ -160,39 +196,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
         );
     }
 
-    if let Some(active) = &app.active_mount {
-        content = content.push(
-            container(
-                column![
-                    text("Connected").size(14).color(theme::ACCENT_SUCCESS),
-                    text(format!("{}  ->  {}", active.remote_path, active.mount_point))
-                        .size(12)
-                        .font(iced::Font::MONOSPACE)
-                        .color(theme::TEXT_PRIMARY),
-                    text("Keep this app running (or minimized to the system tray) to keep the mounted folder accessible.")
-                        .size(12)
-                        .color(theme::TEXT_MUTED),
-                ]
-                .spacing(4),
-            )
-            .padding(14)
+    content = content.push(
+        container(monitor_view::view_mount_activity_log(app))
+            .padding(12)
             .width(Length::Fill)
             .style(theme::card_style),
-        );
-    } else {
-        content = content.push(
-            container(
-                text("Not mounted. Click Mount to access your cloud folder on this computer.")
-                    .size(13)
-                    .color(theme::TEXT_MUTED),
-            )
-            .padding(14)
-            .width(Length::Fill)
-            .style(theme::subtle_box_style),
-        );
-    }
+    );
 
-    scrollable(container(content).padding([4, 16]).width(Length::Fill))
+    let body = container(content).padding([4, 16]).width(Length::Fill);
+
+    scrollable(body)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()

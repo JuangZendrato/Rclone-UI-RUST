@@ -1,6 +1,8 @@
 //! Scheduled job models, atomic JSON persistence, and next-run calculation.
 
-use crate::rclone::command::TransferMode;
+use crate::rclone::command::{
+    default_ignore_items, effective_excludes_for, ConflictResolution, IgnoreItem, TransferMode,
+};
 use chrono::{DateTime, Local, NaiveTime, TimeDelta, TimeZone, Utc};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -19,6 +21,14 @@ impl ScheduleKind {
     /// Human-readable English summary of the schedule cadence.
     pub fn label(self) -> String {
         match self {
+            Self::Interval { minutes } if minutes >= 60 && minutes % 60 == 0 => {
+                let hours = minutes / 60;
+                if hours == 1 {
+                    "Every 1 hour".to_string()
+                } else {
+                    format!("Every {hours} hours")
+                }
+            }
             Self::Interval { minutes } => format!("Every {minutes} min"),
             Self::Daily { hour, minute } => format!("Daily at {hour:02}:{minute:02}"),
         }
@@ -31,29 +41,104 @@ fn default_true() -> bool {
 
 /// Persisted scheduled BiSync profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "ScheduledJobSerde")]
 pub struct ScheduledJob {
     pub id: Uuid,
     pub name: String,
     pub source: String,
     pub destination: String,
     pub mode: TransferMode,
-    #[serde(default)]
     pub track_renames: bool,
-    #[serde(default = "default_true")]
-    pub resolve_newer_conflict: bool,
-    #[serde(default = "default_true")]
+    pub conflict_resolution: ConflictResolution,
+    pub ignore_items: Vec<IgnoreItem>,
     pub needs_resync: bool,
     pub schedule: ScheduleKind,
     pub enabled: bool,
     pub last_run: Option<DateTime<Utc>>,
     pub last_status: Option<String>,
-    #[serde(default)]
     pub next_run: Option<DateTime<Utc>>,
-    #[serde(default)]
     pub revision: u64,
 }
 
+#[derive(Deserialize)]
+struct ScheduledJobSerde {
+    id: Uuid,
+    name: String,
+    source: String,
+    destination: String,
+    mode: TransferMode,
+    #[serde(default = "default_true")]
+    track_renames: bool,
+    #[serde(default)]
+    conflict_resolution: Option<ConflictResolution>,
+    #[serde(default)]
+    resolve_newer_conflict: Option<bool>,
+    #[serde(default)]
+    ignore_items: Option<Vec<IgnoreItem>>,
+    #[serde(default)]
+    skip_dev_cache: bool,
+    #[serde(default)]
+    extra_excludes: String,
+    #[serde(default = "default_true")]
+    needs_resync: bool,
+    schedule: ScheduleKind,
+    enabled: bool,
+    last_run: Option<DateTime<Utc>>,
+    last_status: Option<String>,
+    #[serde(default)]
+    next_run: Option<DateTime<Utc>>,
+    #[serde(default)]
+    revision: u64,
+}
+
+impl From<ScheduledJobSerde> for ScheduledJob {
+    fn from(raw: ScheduledJobSerde) -> Self {
+        let conflict_resolution = raw.conflict_resolution.unwrap_or_else(|| {
+            if raw.resolve_newer_conflict == Some(false) {
+                ConflictResolution::KeepBoth
+            } else {
+                ConflictResolution::Newer
+            }
+        });
+        let ignore_items = raw.ignore_items.unwrap_or_else(|| {
+            effective_excludes_for(raw.skip_dev_cache, &raw.extra_excludes)
+                .into_iter()
+                .map(|pattern| IgnoreItem {
+                    pattern,
+                    enabled: true,
+                })
+                .collect()
+        });
+        Self {
+            id: raw.id,
+            name: raw.name,
+            source: raw.source,
+            destination: raw.destination,
+            mode: raw.mode,
+            track_renames: raw.track_renames,
+            conflict_resolution,
+            ignore_items,
+            needs_resync: raw.needs_resync,
+            schedule: raw.schedule,
+            enabled: raw.enabled,
+            last_run: raw.last_run,
+            last_status: raw.last_status,
+            next_run: raw.next_run,
+            revision: raw.revision,
+        }
+    }
+}
+
 impl ScheduledJob {
+    /// Returns enabled `--exclude` patterns for this schedule.
+    pub fn active_excludes(&self) -> Vec<String> {
+        self.ignore_items
+            .iter()
+            .filter(|item| item.enabled)
+            .map(|item| item.pattern.clone())
+            .collect()
+    }
+
     /// Creates a new enabled scheduled job after validating its next-run calculation.
     pub fn try_new(
         name: String,
@@ -70,8 +155,9 @@ impl ScheduledJob {
             source,
             destination,
             mode,
-            track_renames: false,
-            resolve_newer_conflict: true,
+            track_renames: true,
+            conflict_resolution: ConflictResolution::Newer,
+            ignore_items: default_ignore_items(),
             needs_resync: true,
             schedule,
             enabled: true,
@@ -269,8 +355,34 @@ mod tests {
         assert_eq!(parsed.name, "Backup Harian");
         assert_eq!(parsed.mode, TransferMode::BiSync);
         assert!(parsed.needs_resync);
-        assert!(parsed.resolve_newer_conflict);
+        assert_eq!(parsed.conflict_resolution, ConflictResolution::Newer);
+        assert!(parsed.track_renames);
+        assert_eq!(parsed.active_excludes().len(), 5);
         assert!(parsed.next_run.is_some());
+    }
+
+    #[test]
+    fn deserializes_legacy_schedule_without_new_filter_or_conflict_fields() {
+        let legacy_json = r#"{
+            "id": "00000000-0000-0000-0000-000000000001",
+            "name": "Legacy",
+            "source": "/home/user/Docs",
+            "destination": "goog:Docs",
+            "mode": "BiSync",
+            "resolve_newer_conflict": true,
+            "schedule": { "Interval": { "minutes": 60 } },
+            "enabled": true,
+            "last_run": null,
+            "last_status": null
+        }"#;
+        let parsed: ScheduledJob = serde_json::from_str(legacy_json).expect("legacy json");
+        assert_eq!(parsed.conflict_resolution, ConflictResolution::Newer);
+        assert!(parsed.active_excludes().is_empty());
+
+        let legacy_false_json = legacy_json.replace("\"resolve_newer_conflict\": true", "\"resolve_newer_conflict\": false");
+        let parsed_false: ScheduledJob =
+            serde_json::from_str(&legacy_false_json).expect("legacy false json");
+        assert_eq!(parsed_false.conflict_resolution, ConflictResolution::KeepBoth);
     }
 
     #[test]
@@ -281,5 +393,12 @@ mod tests {
             try_compute_next_run(ScheduleKind::Interval { minutes: i64::MAX as u64 }, now)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn formats_interval_labels_cleanly() {
+        assert_eq!(ScheduleKind::Interval { minutes: 15 }.label(), "Every 15 min");
+        assert_eq!(ScheduleKind::Interval { minutes: 60 }.label(), "Every 1 hour");
+        assert_eq!(ScheduleKind::Interval { minutes: 240 }.label(), "Every 4 hours");
     }
 }

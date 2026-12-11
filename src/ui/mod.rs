@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod browser_view;
+pub mod dropdown;
 pub mod monitor_view;
 pub mod mount_view;
 pub mod theme;

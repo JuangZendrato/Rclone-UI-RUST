@@ -212,15 +212,38 @@ pub fn filter_entries(entries: &[LsEntry], show_hidden: bool) -> Vec<&LsEntry> {
         .collect()
 }
 
-/// Joins an optional new subfolder onto `current_path` for the Remote Folder Picker,
-/// trimming whitespace and extra slashes.
-pub fn join_remote_picker_path(current_path: &str, new_subfolder: &str) -> String {
-    let clean_sub = new_subfolder.trim().trim_matches('/');
-    if clean_sub.is_empty() {
-        current_path.to_string()
-    } else {
-        join_path(current_path, clean_sub)
+/// Splits a remote (`goog:Docs/Notes`, `sftp:/etc`) or local (`/home/user/Docs`) path into
+/// `(label, full_path)` breadcrumb segments, preserving significant whitespace and absolute remote roots.
+pub fn breadcrumb_segments(path: &str) -> Vec<(String, String)> {
+    if path.trim().is_empty() {
+        return Vec::new();
     }
+    if let Some((remote, rest)) = path.split_once(':') {
+        if !remote.is_empty() && !remote.contains('/') {
+            let root = if rest.starts_with('/') {
+                format!("{remote}:/")
+            } else {
+                format!("{remote}:")
+            };
+            let mut out = vec![(root.clone(), root.clone())];
+            let mut acc = root;
+            for part in rest.split('/').filter(|p| !p.is_empty()) {
+                acc = join_path(&acc, part);
+                out.push((part.to_string(), acc.clone()));
+            }
+            return out;
+        }
+    }
+    if path.starts_with('/') {
+        let mut out = vec![("/".to_string(), "/".to_string())];
+        let mut acc = String::new();
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            acc = format!("{acc}/{part}");
+            out.push((part.to_string(), acc.clone()));
+        }
+        return out;
+    }
+    vec![(path.to_string(), path.to_string())]
 }
 
 fn sort_entries(entries: &mut [LsEntry]) {
@@ -266,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn filters_hidden_entries_and_joins_picker_subfolder() {
+    fn filters_hidden_entries() {
         let entries = vec![
             LsEntry {
                 path: ".config".into(),
@@ -285,10 +308,45 @@ mod tests {
         ];
         assert_eq!(filter_entries(&entries, false).len(), 1);
         assert_eq!(filter_entries(&entries, true).len(), 2);
+    }
+
+    #[test]
+    fn breadcrumb_segments_splits_remote_and_local_paths() {
         assert_eq!(
-            join_remote_picker_path("goog:Backup", " /2026/ "),
-            "goog:Backup/2026"
+            breadcrumb_segments("goog:Documents/Notes Obsidian"),
+            vec![
+                ("goog:".to_string(), "goog:".to_string()),
+                ("Documents".to_string(), "goog:Documents".to_string()),
+                (
+                    "Notes Obsidian".to_string(),
+                    "goog:Documents/Notes Obsidian".to_string()
+                ),
+            ]
         );
-        assert_eq!(join_remote_picker_path("goog:", "  "), "goog:");
+        assert_eq!(
+            breadcrumb_segments("/home/juangz/Projects"),
+            vec![
+                ("/".to_string(), "/".to_string()),
+                ("home".to_string(), "/home".to_string()),
+                ("juangz".to_string(), "/home/juangz".to_string()),
+                ("Projects".to_string(), "/home/juangz/Projects".to_string()),
+            ]
+        );
+        assert_eq!(
+            breadcrumb_segments("/tmp/Backup "),
+            vec![
+                ("/".to_string(), "/".to_string()),
+                ("tmp".to_string(), "/tmp".to_string()),
+                ("Backup ".to_string(), "/tmp/Backup ".to_string()),
+            ]
+        );
+        assert_eq!(
+            breadcrumb_segments("sftp:/etc/nginx"),
+            vec![
+                ("sftp:/".to_string(), "sftp:/".to_string()),
+                ("etc".to_string(), "sftp:/etc".to_string()),
+                ("nginx".to_string(), "sftp:/etc/nginx".to_string()),
+            ]
+        );
     }
 }

@@ -85,6 +85,51 @@ pub enum ParsedLine {
     Raw(String),
 }
 
+/// Strips ANSI CSI escape sequences (e.g. `\x1b[31m`, `\x1b[0m`) as well as orphaned SGR
+/// codes (e.g. `[31m`, `[93m`, `[0m`) from rclone log lines without touching `[INFO]` or `[Test Run]`.
+pub fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next_ch in chars.by_ref() {
+                if ('@'..='~').contains(&next_ch) {
+                    break;
+                }
+            }
+        } else if ch == '[' {
+            let mut lookahead = chars.clone();
+            let mut sgr_len = 0usize;
+            let mut has_digit = false;
+            let mut valid_sgr = false;
+            for next_ch in lookahead.by_ref() {
+                sgr_len += next_ch.len_utf8();
+                if next_ch.is_ascii_digit() {
+                    has_digit = true;
+                } else if next_ch == ';' {
+                    continue;
+                } else if next_ch == 'm' && has_digit {
+                    valid_sgr = true;
+                    break;
+                } else {
+                    break;
+                }
+            }
+            if valid_sgr {
+                for _ in 0..sgr_len {
+                    chars.next();
+                }
+            } else {
+                out.push(ch);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Parses one line of rclone stderr/stdout output into a [`ParsedLine`].
 pub fn parse_rclone_line(line: &str) -> ParsedLine {
     let trimmed = line.trim();
@@ -98,11 +143,11 @@ pub fn parse_rclone_line(line: &str) -> ParsedLine {
         return ParsedLine::Log {
             time: env.time,
             level: env.level,
-            msg: env.msg,
+            msg: strip_ansi_codes(&env.msg),
             object: env.object,
         };
     }
-    ParsedLine::Raw(trimmed.to_string())
+    ParsedLine::Raw(strip_ansi_codes(trimmed))
 }
 
 #[cfg(test)]
@@ -168,5 +213,22 @@ mod tests {
             }
             other => panic!("expected Stats, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn strips_ansi_escape_sequences_from_logs() {
+        let json = r#"{"level":"notice","msg":"Failed to bisync: \u001b[31mprior lock file found: \u001b[93m/tmp/test.lck\u001b[0m","time":"2026-12-03T16:38:01+07:00"}"#;
+        match parse_rclone_line(json) {
+            ParsedLine::Log { msg, .. } => {
+                assert_eq!(msg, "Failed to bisync: prior lock file found: /tmp/test.lck");
+            }
+            other => panic!("expected Log, got {other:?}"),
+        }
+
+        let orphaned = "[INFO] Failed: [31mprior lock file found [1;33m/tmp/a.lck [0m [Test Run]";
+        assert_eq!(
+            strip_ansi_codes(orphaned),
+            "[INFO] Failed: prior lock file found /tmp/a.lck  [Test Run]"
+        );
     }
 }

@@ -1,8 +1,11 @@
 //! Main application state, Elm update loop, Top Bar, and daemon/tray lifecycle.
 
-use crate::history::{self, load_history_sync, save_history, LogEntry, RunSummary};
+use crate::history::{self, load_history_sync, save_history, LogEntry};
 use crate::rclone::browser::{self, LsEntry};
-use crate::rclone::command::{is_destructive_bare_root, TransferMode, TransferRequest};
+use crate::rclone::command::{
+    default_ignore_items, is_destructive_bare_root, ConflictResolution, IgnoreItem, TransferMode,
+    TransferRequest,
+};
 use crate::rclone::log_parser::{ParsedLine, RcloneStats};
 use crate::rclone::mount::{self, load_mount_config_sync, save_mount_config, MountConfig, MountEvent};
 use crate::rclone::runner::{self, RunnerEvent};
@@ -14,7 +17,7 @@ use crate::ui::{browser_view, monitor_view, mount_view, theme, transfer_view};
 use chrono::{DateTime, Local, Utc};
 use iced::widget::{button, column, container, row, rule, text};
 use iced::{window, Alignment, Background, Border, Color, Element, Length, Subscription, Task, Theme};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -34,9 +37,9 @@ pub enum Tab {
 /// Filter for the Monitor & Log viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogFilter {
-    All,
-    TransfersOnly,
+    Activity,
     ErrorsOnly,
+    All,
 }
 
 /// Grace period for normal scheduler tick latency on `Daily` jobs (5 minutes).
@@ -45,12 +48,15 @@ const DAILY_GRACE_PERIOD_SECS: i64 = 300;
 /// State of the currently running rclone transfer (Single Active Transfer policy).
 #[derive(Debug, Clone)]
 pub struct ActiveTransfer {
+    pub id: u64,
     pub pid: u32,
+    pub request: TransferRequest,
     pub command_preview: String,
     pub dry_run: bool,
     pub stats: RcloneStats,
     pub schedule_id: Option<Uuid>,
     pub schedule_revision: Option<u64>,
+    pub detected_lock_file: Option<String>,
     pub recent_highlights: VecDeque<String>,
     pub cancel_tx: watch::Sender<bool>,
 }
@@ -78,7 +84,9 @@ pub struct RemotePickerModal {
     pub target: RemotePickerTarget,
     pub selected_remote: Option<String>,
     pub current_path: String,
-    pub new_subfolder_name: String,
+    pub selected_path: Option<String>,
+    pub expanded_paths: HashSet<String>,
+    pub loading_branches: HashSet<String>,
     pub loading: bool,
     pub error: Option<String>,
 }
@@ -92,22 +100,64 @@ pub enum BrowserLoadState {
     Error(String),
 }
 
-/// Action to execute when the user confirms the BiSync modal.
+/// Action to execute when the user confirms a critical action modal.
 #[derive(Debug, Clone)]
 pub enum ConfirmAction {
     StartTransfer {
-        request: TransferRequest,
+        request: Box<TransferRequest>,
         schedule_id: Option<Uuid>,
-        save_profile: Option<ScheduledJob>,
+        save_profile: Option<Box<ScheduledJob>>,
+    },
+    SaveNewSchedule(Box<ScheduledJob>),
+    DeleteSchedule {
+        id: Uuid,
+    },
+    StopActiveTransfer {
+        transfer_id: u64,
+    },
+    UnmountDrive,
+    ClearStaleLock {
+        lock_path: String,
+        retry_request: Box<TransferRequest>,
+        schedule_id: Option<Uuid>,
     },
 }
 
-/// Confirmation modal state for two-way BiSync.
+/// Confirmation modal state requiring explicit awareness checkbox acknowledgement.
 #[derive(Debug, Clone)]
 pub struct ConfirmModal {
-    pub request: TransferRequest,
+    pub title: String,
+    pub summary: String,
+    pub awareness_text: String,
+    pub proceed_label: String,
+    pub acknowledged: bool,
+    pub request: Option<TransferRequest>,
     pub bare_remote_warning: bool,
     pub action: ConfirmAction,
+}
+
+/// Stage of the `[ Save ] -> Saved -> Test Run -> Start BiSync -> Syncing` pipeline bar.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SavePipelineStage {
+    #[default]
+    Idle,
+    SavedAndTesting {
+        job_id: Uuid,
+    },
+    ReadyToSync {
+        job_id: Uuid,
+    },
+    Syncing {
+        job_id: Uuid,
+    },
+}
+
+/// Which floating dropdown popover is currently open on the BiSync form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BiSyncDropdown {
+    Schedule,
+    IgnoreList,
+    Conflict,
 }
 
 /// Unified form state on the BiSync tab (creates a new scheduled BiSync or edits an existing one).
@@ -115,14 +165,18 @@ pub struct ConfirmModal {
 pub struct BiSyncForm {
     pub editing_id: Option<Uuid>,
     pub name: String,
+    pub editing_title: bool,
+    pub title_draft: String,
+    pub name_edited_manually: bool,
     pub source: String,
     pub destination: String,
-    pub track_renames: bool,
-    pub resolve_newer_conflict: bool,
-    pub is_daily: bool,
-    pub interval_minutes: String,
-    pub daily_hour: String,
-    pub daily_minute: String,
+    pub conflict_resolution: ConflictResolution,
+    pub ignore_items: Vec<IgnoreItem>,
+    pub interval_value: String,
+    pub interval_is_hours: bool,
+    pub open_dropdown: Option<BiSyncDropdown>,
+    pub adding_ignore: bool,
+    pub new_ignore_input: String,
     pub error: Option<String>,
 }
 
@@ -131,16 +185,49 @@ impl Default for BiSyncForm {
         Self {
             editing_id: None,
             name: String::new(),
+            editing_title: false,
+            title_draft: String::new(),
+            name_edited_manually: false,
             source: String::new(),
             destination: String::new(),
-            track_renames: false,
-            resolve_newer_conflict: true,
-            is_daily: false,
-            interval_minutes: "60".to_string(),
-            daily_hour: "22".to_string(),
-            daily_minute: "00".to_string(),
+            conflict_resolution: ConflictResolution::Newer,
+            ignore_items: default_ignore_items(),
+            interval_value: "15".to_string(),
+            interval_is_hours: false,
+            open_dropdown: None,
+            adding_ignore: false,
+            new_ignore_input: String::new(),
             error: None,
         }
+    }
+}
+
+impl BiSyncForm {
+    /// Returns enabled `--exclude` patterns from the checklist.
+    pub fn active_excludes(&self) -> Vec<String> {
+        self.ignore_items
+            .iter()
+            .filter(|item| item.enabled)
+            .map(|item| item.pattern.clone())
+            .collect()
+    }
+
+    /// Human-readable summary for the Schedule dropdown button (e.g. `Every 15 Minutes`).
+    pub fn schedule_summary(&self) -> String {
+        let num = self.interval_value.trim();
+        let num_display = if num.is_empty() { "?" } else { num };
+        let unit = if self.interval_is_hours {
+            if num == "1" {
+                "Hour"
+            } else {
+                "Hours"
+            }
+        } else if num == "1" {
+            "Minute"
+        } else {
+            "Minutes"
+        };
+        format!("Every {num_display} {unit}")
     }
 }
 
@@ -153,7 +240,7 @@ pub struct App {
 
     // Unified BiSync & Schedule tab state
     pub bisync_form: BiSyncForm,
-    pub show_raw_command: bool,
+    pub save_pipeline: SavePipelineStage,
     pub show_confirm_command: bool,
     pub transfer_error: Option<String>,
     pub confirm_modal: Option<ConfirmModal>,
@@ -162,8 +249,14 @@ pub struct App {
 
     // Active job & logs
     pub active_transfer: Option<ActiveTransfer>,
-    pub last_run_summary: Option<RunSummary>,
+    pub next_transfer_id: u64,
     pub logs: VecDeque<LogEntry>,
+    pub next_log_id: u64,
+    pub selected_log_ids: HashSet<u64>,
+    pub last_selected_log_id: Option<u64>,
+    pub log_shift_held: bool,
+    pub log_top_count: String,
+    pub logs_copy_feedback: Option<String>,
     pub log_filter: LogFilter,
     pub last_status_banner: Option<String>,
 
@@ -176,6 +269,9 @@ pub struct App {
     pub browser_target_path: String,
     pub browser_state: BrowserLoadState,
     pub browser_cache: HashMap<String, Vec<LsEntry>>,
+    pub browser_selected_path: Option<String>,
+    pub browser_expanded_paths: HashSet<String>,
+    pub browser_loading_branches: HashSet<String>,
     pub browser_request_id: u64,
     pub show_hidden_files: bool,
 
@@ -194,7 +290,6 @@ pub struct App {
     pub mount_saved_seq: u64,
     pub active_mount: Option<ActiveMount>,
     pub mount_error: Option<String>,
-    pub show_mount_command: bool,
 
     // Graceful shutdown state
     pub pending_exit: bool,
@@ -210,36 +305,48 @@ pub enum Message {
     SelectTab(Tab),
 
     // Unified BiSync tab
-    FormNameChanged(String),
+    StartEditingTitle,
+    TitleDraftChanged(String),
+    ConfirmEditTitle,
+    CancelEditTitle,
     SourceChanged(String),
     DestinationChanged(String),
-    SwapPaths,
-    ToggleTrackRenames(bool),
-    ToggleResolveNewer(bool),
-    FormKindChanged(bool),
+    SwapFolders,
+    ConflictResolutionChanged(ConflictResolution),
+    ToggleDropdown(BiSyncDropdown),
+    CloseDropdowns,
+    HandleEscape,
     FormIntervalChanged(String),
-    FormHourChanged(String),
-    FormMinuteChanged(String),
+    IntervalUnitChanged(bool),
+    ToggleIgnoreItem(usize, bool),
+    StartAddingIgnore,
+    NewIgnoreInputChanged(String),
+    ConfirmAddIgnore,
     PickSourceFolder,
     PickDestinationFolder,
     SourceFolderPicked(Option<String>),
     DestinationFolderPicked(Option<String>),
-    RequestDryRun,
-    RequestRunAndSave,
+    SaveAndDryRun,
+    StartBiSyncAfterDryRun,
     SaveProfileOnly,
     CancelEditProfile,
-    ToggleRawCommand,
     ToggleConfirmCommand,
-    DismissRunSummary,
+    ConfirmModalToggleAck(bool),
     ConfirmModalProceed,
     ConfirmModalCancel,
     OpenRemotePicker(RemotePickerTarget),
     RemotePickerSelectRemote(String),
     RemotePickerNavigate(String),
+    RemotePickerSelectPath(String),
+    RemotePickerToggleBranch(String),
     RemotePickerUp,
     RemotePickerRefresh,
-    RemotePickerNewFolderChanged(String),
     RemotePickerLoaded {
+        request_id: u64,
+        path: String,
+        result: Result<Vec<LsEntry>, String>,
+    },
+    RemotePickerBranchLoaded {
         request_id: u64,
         path: String,
         result: Result<Vec<LsEntry>, String>,
@@ -254,6 +361,13 @@ pub enum Message {
     RemotesLoaded(u64, Result<Vec<String>, String>),
     BrowserPathChanged(String),
     NavigateTo(String),
+    BrowserSelectPath(String),
+    BrowserToggleBranch(String),
+    BrowserBranchLoaded {
+        request_id: u64,
+        path: String,
+        result: Result<Vec<LsEntry>, String>,
+    },
     NavigateUp,
     RefreshBrowser,
     ToggleShowHiddenFiles,
@@ -267,8 +381,13 @@ pub enum Message {
 
     // Monitor & Log tab
     SetLogFilter(LogFilter),
+    LogModifiersChanged(bool),
+    ToggleLogSelection(u64),
+    LogTopCountChanged(String),
+    SelectTopLogs,
+    ClearLogSelection,
     CopyLogsToClipboard,
-    ClearLogs,
+    CopySelectedShortcut,
 
     // Saved BiSync schedule actions
     SchedulerTick(DateTime<Utc>),
@@ -286,7 +405,6 @@ pub enum Message {
     PickMountPointFolder,
     MountPointPicked(Option<String>),
     ToggleAutoMount(bool),
-    ToggleMountCommand,
     StartMount,
     StopMount,
     OpenMountedFolder,
@@ -304,14 +422,19 @@ impl App {
         };
 
         let home_dir = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
-        let (mut logs, last_run_summary) = load_history_sync();
+        let mut logs = load_history_sync();
         if let Some(warn) = tray_warn {
-            logs.push_back(LogEntry {
-                timestamp: now_hms(),
-                level: "warn".to_string(),
-                message: format!("System tray inactive: {warn}"),
-                dry_run: false,
-            });
+            logs.push_back(LogEntry::new(
+                now_hms(),
+                "warn",
+                format!("System tray inactive: {warn}"),
+                false,
+            ));
+        }
+        let mut next_log_id = 1u64;
+        for entry in &mut logs {
+            entry.id = next_log_id;
+            next_log_id += 1;
         }
 
         let (schedules, schedule_load_error, scheduler_status) = match load_schedules_sync() {
@@ -328,16 +451,22 @@ impl App {
             _tray: tray_handle,
             tray_ids,
             bisync_form: BiSyncForm::default(),
-            show_raw_command: false,
+            save_pipeline: SavePipelineStage::Idle,
             show_confirm_command: false,
             transfer_error: None,
             confirm_modal: None,
             remote_picker: None,
             remote_picker_request_id: 0,
             active_transfer: None,
-            last_run_summary,
+            next_transfer_id: 1,
             logs,
-            log_filter: LogFilter::All,
+            next_log_id,
+            selected_log_ids: HashSet::new(),
+            last_selected_log_id: None,
+            log_shift_held: false,
+            log_top_count: "10".to_string(),
+            logs_copy_feedback: None,
+            log_filter: LogFilter::Activity,
             last_status_banner: None,
             remotes: Vec::new(),
             remotes_loading: true,
@@ -347,6 +476,9 @@ impl App {
             browser_target_path: home_dir.clone(),
             browser_state: BrowserLoadState::Idle,
             browser_cache: HashMap::new(),
+            browser_selected_path: None,
+            browser_expanded_paths: HashSet::new(),
+            browser_loading_branches: HashSet::new(),
             browser_request_id: 1,
             show_hidden_files: false,
             schedules,
@@ -361,7 +493,6 @@ impl App {
             mount_saved_seq: 0,
             active_mount: None,
             mount_error: None,
-            show_mount_command: false,
             pending_exit: false,
         };
 
@@ -416,6 +547,37 @@ impl App {
             );
         }
 
+        if (self.active_tab == Tab::Monitor
+            || self.active_tab == Tab::Transfer
+            || self.active_tab == Tab::Mount)
+            && self.confirm_modal.is_none()
+            && self.remote_picker.is_none()
+        {
+            subs.push(iced::event::listen_with(|event, status, _id| match event {
+                iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(mods)) => {
+                    Some(Message::LogModifiersChanged(mods.shift()))
+                }
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                    ..
+                }) => Some(Message::HandleEscape),
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Character(c),
+                    modifiers,
+                    ..
+                }) if status == iced::event::Status::Ignored
+                    && modifiers.command()
+                    && c.eq_ignore_ascii_case("c") =>
+                {
+                    Some(Message::CopySelectedShortcut)
+                }
+                iced::Event::Window(iced::window::Event::Unfocused) => {
+                    Some(Message::LogModifiersChanged(false))
+                }
+                _ => None,
+            }));
+        }
+
         Subscription::batch(subs)
     }
 
@@ -437,6 +599,7 @@ impl App {
                 let has_pending_save = self.has_pending_saves();
                 if self._tray.is_some() && (has_enabled_schedules || has_active || has_mount) {
                     self.main_window = None;
+                    self.log_shift_held = false;
                     window::close(id)
                 } else if has_active || has_mount || has_pending_save {
                     self.pending_exit = true;
@@ -489,59 +652,168 @@ impl App {
             }
             Message::SelectTab(tab) => {
                 self.active_tab = tab;
+                self.log_shift_held = false;
+                self.selected_log_ids.clear();
+                self.last_selected_log_id = None;
+                self.logs_copy_feedback = None;
+                self.bisync_form.editing_title = false;
+                self.bisync_form.open_dropdown = None;
                 Task::none()
             }
 
             // Unified BiSync tab
-            Message::FormNameChanged(v) => {
-                self.bisync_form.name = v;
+            Message::StartEditingTitle => {
+                if self.active_transfer.is_some() {
+                    return Task::none();
+                }
+                self.bisync_form.title_draft = if self.bisync_form.name_edited_manually
+                    && !self.bisync_form.name.trim().is_empty()
+                {
+                    self.bisync_form.name.clone()
+                } else {
+                    auto_bisync_title(&self.bisync_form.source, &self.bisync_form.destination)
+                };
+                self.bisync_form.editing_title = true;
+                Task::none()
+            }
+            Message::TitleDraftChanged(v) => {
+                self.bisync_form.title_draft = v;
+                Task::none()
+            }
+            Message::ConfirmEditTitle => {
+                let trimmed = self.bisync_form.title_draft.trim().to_string();
+                if trimmed.is_empty() {
+                    self.bisync_form.name.clear();
+                    self.bisync_form.name_edited_manually = false;
+                } else {
+                    self.bisync_form.name = trimmed;
+                    self.bisync_form.name_edited_manually = true;
+                }
+                self.bisync_form.editing_title = false;
                 self.bisync_form.error = None;
+                self.save_pipeline = SavePipelineStage::Idle;
+                Task::none()
+            }
+            Message::CancelEditTitle => {
+                self.bisync_form.editing_title = false;
                 Task::none()
             }
             Message::SourceChanged(s) => {
                 self.bisync_form.source = s;
                 self.bisync_form.error = None;
                 self.transfer_error = None;
+                self.save_pipeline = SavePipelineStage::Idle;
                 Task::none()
             }
             Message::DestinationChanged(d) => {
                 self.bisync_form.destination = d;
                 self.bisync_form.error = None;
                 self.transfer_error = None;
+                self.save_pipeline = SavePipelineStage::Idle;
                 Task::none()
             }
-            Message::SwapPaths => {
+            Message::SwapFolders => {
                 std::mem::swap(&mut self.bisync_form.source, &mut self.bisync_form.destination);
+                self.bisync_form.conflict_resolution = match self.bisync_form.conflict_resolution {
+                    ConflictResolution::Path1 => ConflictResolution::Path2,
+                    ConflictResolution::Path2 => ConflictResolution::Path1,
+                    other => other,
+                };
                 self.bisync_form.error = None;
                 self.transfer_error = None;
+                self.save_pipeline = SavePipelineStage::Idle;
                 Task::none()
             }
-            Message::ToggleTrackRenames(enabled) => {
-                self.bisync_form.track_renames = enabled;
+            Message::ConflictResolutionChanged(policy) => {
+                self.bisync_form.conflict_resolution = policy;
+                self.bisync_form.open_dropdown = None;
+                self.save_pipeline = SavePipelineStage::Idle;
                 Task::none()
             }
-            Message::ToggleResolveNewer(enabled) => {
-                self.bisync_form.resolve_newer_conflict = enabled;
+            Message::ToggleDropdown(which) => {
+                let next = if self.bisync_form.open_dropdown == Some(which) {
+                    None
+                } else {
+                    Some(which)
+                };
+                if self.bisync_form.open_dropdown == Some(BiSyncDropdown::IgnoreList)
+                    && next != Some(BiSyncDropdown::IgnoreList)
+                {
+                    self.bisync_form.adding_ignore = false;
+                    self.bisync_form.new_ignore_input.clear();
+                }
+                self.bisync_form.open_dropdown = next;
                 Task::none()
             }
-            Message::FormKindChanged(is_daily) => {
-                self.bisync_form.is_daily = is_daily;
-                self.bisync_form.error = None;
+            Message::CloseDropdowns => {
+                if self.bisync_form.open_dropdown == Some(BiSyncDropdown::IgnoreList) {
+                    self.bisync_form.adding_ignore = false;
+                    self.bisync_form.new_ignore_input.clear();
+                }
+                self.bisync_form.open_dropdown = None;
+                Task::none()
+            }
+            Message::HandleEscape => {
+                if self.bisync_form.open_dropdown.is_some() {
+                    return self.update(Message::CloseDropdowns);
+                }
+                if self.bisync_form.editing_title {
+                    self.bisync_form.editing_title = false;
+                    return Task::none();
+                }
+                if !self.selected_log_ids.is_empty() {
+                    return self.update(Message::ClearLogSelection);
+                }
                 Task::none()
             }
             Message::FormIntervalChanged(v) => {
-                self.bisync_form.interval_minutes = v;
+                self.bisync_form.interval_value = v;
                 self.bisync_form.error = None;
+                self.save_pipeline = SavePipelineStage::Idle;
                 Task::none()
             }
-            Message::FormHourChanged(v) => {
-                self.bisync_form.daily_hour = v;
+            Message::IntervalUnitChanged(is_hours) => {
+                self.bisync_form.interval_is_hours = is_hours;
                 self.bisync_form.error = None;
+                self.save_pipeline = SavePipelineStage::Idle;
                 Task::none()
             }
-            Message::FormMinuteChanged(v) => {
-                self.bisync_form.daily_minute = v;
-                self.bisync_form.error = None;
+            Message::ToggleIgnoreItem(idx, enabled) => {
+                if let Some(item) = self.bisync_form.ignore_items.get_mut(idx) {
+                    item.enabled = enabled;
+                    self.save_pipeline = SavePipelineStage::Idle;
+                }
+                Task::none()
+            }
+            Message::StartAddingIgnore => {
+                self.bisync_form.adding_ignore = true;
+                self.bisync_form.new_ignore_input.clear();
+                Task::none()
+            }
+            Message::NewIgnoreInputChanged(v) => {
+                self.bisync_form.new_ignore_input = v;
+                Task::none()
+            }
+            Message::ConfirmAddIgnore => {
+                let pattern = self.bisync_form.new_ignore_input.trim().to_string();
+                if !pattern.is_empty() {
+                    if let Some(existing) = self
+                        .bisync_form
+                        .ignore_items
+                        .iter_mut()
+                        .find(|i| i.pattern == pattern)
+                    {
+                        existing.enabled = true;
+                    } else {
+                        self.bisync_form.ignore_items.push(IgnoreItem {
+                            pattern,
+                            enabled: true,
+                        });
+                    }
+                    self.save_pipeline = SavePipelineStage::Idle;
+                }
+                self.bisync_form.adding_ignore = false;
+                self.bisync_form.new_ignore_input.clear();
                 Task::none()
             }
             Message::PickSourceFolder => Task::perform(pick_folder_async(), Message::SourceFolderPicked),
@@ -553,6 +825,7 @@ impl App {
                     self.bisync_form.source = p;
                     self.bisync_form.error = None;
                     self.transfer_error = None;
+                    self.save_pipeline = SavePipelineStage::Idle;
                 }
                 Task::none()
             }
@@ -561,31 +834,11 @@ impl App {
                     self.bisync_form.destination = p;
                     self.bisync_form.error = None;
                     self.transfer_error = None;
+                    self.save_pipeline = SavePipelineStage::Idle;
                 }
                 Task::none()
             }
-            Message::RequestDryRun => {
-                let resync = self
-                    .bisync_form
-                    .editing_id
-                    .and_then(|id| self.schedules.iter().find(|j| j.id == id))
-                    .is_none_or(|j| {
-                        j.needs_resync
-                            || j.source != self.bisync_form.source
-                            || j.destination != self.bisync_form.destination
-                    });
-                let req = TransferRequest {
-                    source: self.bisync_form.source.clone(),
-                    destination: self.bisync_form.destination.clone(),
-                    mode: TransferMode::BiSync,
-                    dry_run: true,
-                    track_renames: self.bisync_form.track_renames,
-                    resync,
-                    resolve_newer_conflict: self.bisync_form.resolve_newer_conflict,
-                };
-                self.start_transfer(req, None)
-            }
-            Message::RequestRunAndSave => {
+            Message::SaveAndDryRun => {
                 if self.active_transfer.is_some() {
                     let msg = "A BiSync transfer is already running. Wait for it to finish or click Stop first.";
                     self.transfer_error = Some(msg.to_string());
@@ -599,32 +852,65 @@ impl App {
                         return Task::none();
                     }
                 };
+                let job_id = job.id;
+                let req = TransferRequest {
+                    source: job.source.clone(),
+                    destination: job.destination.clone(),
+                    mode: TransferMode::BiSync,
+                    dry_run: true,
+                    track_renames: true,
+                    resync: job.needs_resync,
+                    conflict_resolution: job.conflict_resolution,
+                    excludes: job.active_excludes(),
+                };
+                self.upsert_schedule(job);
+                self.scheduler_status = None;
+                self.bisync_form.editing_title = false;
+                self.save_pipeline = SavePipelineStage::SavedAndTesting { job_id };
+                let save_task = self.save_schedules_task();
+                let dry_task = self.start_transfer(req, None);
+                Task::batch([save_task, dry_task])
+            }
+            Message::StartBiSyncAfterDryRun => {
+                let SavePipelineStage::ReadyToSync { job_id } = self.save_pipeline else {
+                    return Task::none();
+                };
+                let Some(job) = self.schedules.iter().find(|j| j.id == job_id).cloned() else {
+                    self.save_pipeline = SavePipelineStage::Idle;
+                    return Task::none();
+                };
+                if self.active_transfer.is_some() {
+                    let msg = "A BiSync transfer is already running. Wait for it to finish or click Stop first.";
+                    self.transfer_error = Some(msg.to_string());
+                    self.push_log("warn", msg, false);
+                    return Task::none();
+                }
                 let req = TransferRequest {
                     source: job.source.clone(),
                     destination: job.destination.clone(),
                     mode: TransferMode::BiSync,
                     dry_run: false,
-                    track_renames: job.track_renames,
+                    track_renames: true,
                     resync: job.needs_resync,
-                    resolve_newer_conflict: job.resolve_newer_conflict,
+                    conflict_resolution: job.conflict_resolution,
+                    excludes: job.active_excludes(),
                 };
                 self.show_confirm_command = false;
-                self.confirm_modal = Some(ConfirmModal {
-                    bare_remote_warning: is_destructive_bare_root(
-                        req.mode,
-                        &req.source,
-                        &req.destination,
-                    ),
-                    action: ConfirmAction::StartTransfer {
-                        request: req.clone(),
-                        schedule_id: Some(job.id),
-                        save_profile: Some(job),
+                let bare_warning =
+                    is_destructive_bare_root(req.mode, &req.source, &req.destination);
+                self.confirm_modal = Some(start_transfer_confirm_modal(
+                    req.clone(),
+                    bare_warning,
+                    ConfirmAction::StartTransfer {
+                        request: Box::new(req),
+                        schedule_id: Some(job_id),
+                        save_profile: None,
                     },
-                    request: req,
-                });
+                ));
                 Task::none()
             }
             Message::SaveProfileOnly => {
+                let is_new = self.bisync_form.editing_id.is_none();
                 let job = match self.build_job_from_form() {
                     Ok(j) => j,
                     Err(err) => {
@@ -632,6 +918,31 @@ impl App {
                         return Task::none();
                     }
                 };
+                if is_new {
+                    let req = TransferRequest {
+                        source: job.source.clone(),
+                        destination: job.destination.clone(),
+                        mode: TransferMode::BiSync,
+                        dry_run: false,
+                        track_renames: true,
+                        resync: job.needs_resync,
+                        conflict_resolution: job.conflict_resolution,
+                        excludes: job.active_excludes(),
+                    };
+                    let bare_warning =
+                        is_destructive_bare_root(req.mode, &req.source, &req.destination);
+                    self.show_confirm_command = false;
+                    let mut modal = start_transfer_confirm_modal(
+                        req,
+                        bare_warning,
+                        ConfirmAction::SaveNewSchedule(Box::new(job)),
+                    );
+                    modal.title = "Save Active BiSync Schedule?".to_string();
+                    modal.summary = "This schedule will be active and run automatically on its cadence while the app is open.".to_string();
+                    modal.proceed_label = "Yes, Save Active Schedule".to_string();
+                    self.confirm_modal = Some(modal);
+                    return Task::none();
+                }
                 self.upsert_schedule(job);
                 self.bisync_form = BiSyncForm::default();
                 self.scheduler_status = None;
@@ -641,39 +952,110 @@ impl App {
                 self.bisync_form = BiSyncForm::default();
                 Task::none()
             }
-            Message::ToggleRawCommand => {
-                self.show_raw_command = !self.show_raw_command;
-                Task::none()
-            }
             Message::ToggleConfirmCommand => {
                 self.show_confirm_command = !self.show_confirm_command;
                 Task::none()
             }
-            Message::DismissRunSummary => {
-                self.last_run_summary = None;
-                self.save_history_task()
+            Message::ConfirmModalToggleAck(ack) => {
+                if let Some(modal) = &mut self.confirm_modal {
+                    modal.acknowledged = ack;
+                }
+                Task::none()
             }
             Message::ConfirmModalProceed => {
-                if let Some(modal) = self.confirm_modal.take() {
-                    match modal.action {
-                        ConfirmAction::StartTransfer {
-                            request,
-                            schedule_id,
-                            save_profile,
-                        } => {
-                            let mut save_task = Task::none();
-                            if let Some(job) = save_profile {
-                                self.upsert_schedule(job);
-                                self.bisync_form = BiSyncForm::default();
-                                self.scheduler_status = None;
-                                save_task = self.save_schedules_task();
-                            }
-                            let run_task = self.start_transfer(request, schedule_id);
-                            Task::batch([save_task, run_task])
+                let Some(modal) = self.confirm_modal.take() else {
+                    return Task::none();
+                };
+                if !modal.acknowledged {
+                    self.confirm_modal = Some(modal);
+                    return Task::none();
+                }
+                match modal.action {
+                    ConfirmAction::StartTransfer {
+                        request,
+                        schedule_id,
+                        save_profile,
+                    } => {
+                        let mut save_task = Task::none();
+                        if let Some(job) = save_profile {
+                            self.upsert_schedule(*job);
+                            self.bisync_form = BiSyncForm::default();
+                            self.scheduler_status = None;
+                            save_task = self.save_schedules_task();
                         }
+                        if let SavePipelineStage::ReadyToSync { job_id } = self.save_pipeline {
+                            if schedule_id == Some(job_id) {
+                                self.save_pipeline = SavePipelineStage::Syncing { job_id };
+                            }
+                        }
+                        let run_task = self.start_transfer(*request, schedule_id);
+                        Task::batch([save_task, run_task])
                     }
-                } else {
-                    Task::none()
+                    ConfirmAction::SaveNewSchedule(job) => {
+                        if self.schedule_load_error.is_some() {
+                            return Task::none();
+                        }
+                        self.upsert_schedule(*job);
+                        self.bisync_form = BiSyncForm::default();
+                        self.scheduler_status = None;
+                        self.save_schedules_task()
+                    }
+                    ConfirmAction::DeleteSchedule { id } => {
+                        if self.schedule_load_error.is_some() {
+                            return Task::none();
+                        }
+                        if self
+                            .active_transfer
+                            .as_ref()
+                            .is_some_and(|a| a.schedule_id == Some(id))
+                        {
+                            self.scheduler_status = Some(
+                                "Cannot delete this schedule while it is actively syncing. Stop the transfer first."
+                                    .to_string(),
+                            );
+                            return Task::none();
+                        }
+                        if self.bisync_form.editing_id == Some(id) {
+                            self.bisync_form = BiSyncForm::default();
+                        }
+                        self.schedules.retain(|j| j.id != id);
+                        self.save_schedules_task()
+                    }
+                    ConfirmAction::StopActiveTransfer { transfer_id } => {
+                        if let Some(active) = &self.active_transfer {
+                            if active.id == transfer_id {
+                                let dry_run = active.dry_run;
+                                self.cancel_active_if_any();
+                                self.push_log("warn", "Stopping transfer...", dry_run);
+                            }
+                        }
+                        Task::none()
+                    }
+                    ConfirmAction::UnmountDrive => {
+                        self.cancel_mount_if_any();
+                        self.push_log("info", "[Mount] Unmounting cloud drive...", false);
+                        Task::none()
+                    }
+                    ConfirmAction::ClearStaleLock {
+                        lock_path,
+                        retry_request,
+                        schedule_id,
+                    } => {
+                        if let Err(err) = std::fs::remove_file(&lock_path) {
+                            if err.kind() != std::io::ErrorKind::NotFound {
+                                let msg = format!("Failed to remove stale lock file '{lock_path}': {err}");
+                                self.transfer_error = Some(msg.clone());
+                                self.push_log("error", msg, false);
+                                return Task::none();
+                            }
+                        }
+                        self.push_log(
+                            "info",
+                            format!("[BiSync] Removed stale lock file: {lock_path}"),
+                            retry_request.dry_run,
+                        );
+                        self.start_transfer(*retry_request, schedule_id)
+                    }
                 }
             }
             Message::ConfirmModalCancel => {
@@ -727,11 +1109,39 @@ impl App {
                 }
                 Task::none()
             }
-            Message::RemotePickerNewFolderChanged(name) => {
+            Message::RemotePickerSelectPath(path) => {
                 if let Some(picker) = &mut self.remote_picker {
-                    picker.new_subfolder_name = name;
+                    picker.selected_path = Some(path);
                 }
                 Task::none()
+            }
+            Message::RemotePickerToggleBranch(path) => {
+                let Some(picker) = &mut self.remote_picker else {
+                    return Task::none();
+                };
+                if picker.expanded_paths.remove(&path) {
+                    return Task::none();
+                }
+                picker.expanded_paths.insert(path.clone());
+                if self.browser_cache.contains_key(&path)
+                    || !picker.loading_branches.insert(path.clone())
+                {
+                    return Task::none();
+                }
+                let req_id = self.remote_picker_request_id;
+                Task::perform(
+                    async move {
+                        let res = browser::list_path(path.clone())
+                            .await
+                            .map_err(|e| e.to_string());
+                        (path, res)
+                    },
+                    move |(path, result)| Message::RemotePickerBranchLoaded {
+                        request_id: req_id,
+                        path,
+                        result,
+                    },
+                )
             }
             Message::RemotePickerLoaded {
                 request_id,
@@ -757,6 +1167,30 @@ impl App {
                 }
                 Task::none()
             }
+            Message::RemotePickerBranchLoaded {
+                request_id,
+                path,
+                result,
+            } => {
+                if request_id != self.remote_picker_request_id {
+                    return Task::none();
+                }
+                let Some(picker) = &mut self.remote_picker else {
+                    return Task::none();
+                };
+                picker.loading_branches.remove(&path);
+                match result {
+                    Ok(entries) => {
+                        picker.error = None;
+                        self.browser_cache.insert(path, entries);
+                    }
+                    Err(err) => {
+                        picker.expanded_paths.remove(&path);
+                        picker.error = Some(err);
+                    }
+                }
+                Task::none()
+            }
             Message::RemotePickerConfirm => {
                 let Some(picker) = self.remote_picker.take() else {
                     return Task::none();
@@ -764,10 +1198,9 @@ impl App {
                 if picker.selected_remote.is_none() || picker.current_path.is_empty() {
                     return Task::none();
                 }
-                let final_path = browser::join_remote_picker_path(
-                    &picker.current_path,
-                    &picker.new_subfolder_name,
-                );
+                let final_path = picker
+                    .selected_path
+                    .unwrap_or_else(|| picker.current_path.clone());
                 match picker.target {
                     RemotePickerTarget::TransferSource => {
                         self.bisync_form.source = final_path;
@@ -792,9 +1225,22 @@ impl App {
                 Task::none()
             }
             Message::StopActiveTransfer => {
-                let dry_run = self.active_transfer.as_ref().is_some_and(|a| a.dry_run);
-                self.cancel_active_if_any();
-                self.push_log("warn", "Stopping transfer...", dry_run);
+                let Some(active) = &self.active_transfer else {
+                    return Task::none();
+                };
+                self.show_confirm_command = false;
+                self.confirm_modal = Some(ConfirmModal {
+                    title: "Stop Active BiSync?".to_string(),
+                    summary: "Stopping a sync while it is running will immediately interrupt file transfers.".to_string(),
+                    awareness_text: "I understand stopping mid-sync interrupts active transfers and the app will need to re-check both folders on the next sync, which may take longer.".to_string(),
+                    proceed_label: "Yes, Stop Sync".to_string(),
+                    acknowledged: false,
+                    request: None,
+                    bare_remote_warning: false,
+                    action: ConfirmAction::StopActiveTransfer {
+                        transfer_id: active.id,
+                    },
+                });
                 Task::none()
             }
             Message::RunnerEvent(event) => self.handle_runner_event(event),
@@ -845,6 +1291,9 @@ impl App {
             Message::NavigateTo(path) => {
                 self.browser_path = path.clone();
                 self.browser_target_path = path.clone();
+                self.browser_selected_path = None;
+                self.browser_expanded_paths.clear();
+                self.browser_loading_branches.clear();
                 self.browser_request_id += 1;
                 if let Some(cached) = self.browser_cache.get(&path) {
                     self.browser_loaded_path = path;
@@ -853,6 +1302,55 @@ impl App {
                 }
                 self.browser_state = BrowserLoadState::Loading;
                 self.fetch_browser_task(path, self.browser_request_id)
+            }
+            Message::BrowserSelectPath(path) => {
+                self.browser_selected_path = Some(path);
+                Task::none()
+            }
+            Message::BrowserToggleBranch(path) => {
+                if self.browser_expanded_paths.remove(&path) {
+                    return Task::none();
+                }
+                self.browser_expanded_paths.insert(path.clone());
+                if self.browser_cache.contains_key(&path)
+                    || !self.browser_loading_branches.insert(path.clone())
+                {
+                    return Task::none();
+                }
+                let req_id = self.browser_request_id;
+                Task::perform(
+                    async move {
+                        let res = browser::list_path(path.clone())
+                            .await
+                            .map_err(|e| e.to_string());
+                        (path, res)
+                    },
+                    move |(path, result)| Message::BrowserBranchLoaded {
+                        request_id: req_id,
+                        path,
+                        result,
+                    },
+                )
+            }
+            Message::BrowserBranchLoaded {
+                request_id,
+                path,
+                result,
+            } => {
+                if request_id != self.browser_request_id {
+                    return Task::none();
+                }
+                self.browser_loading_branches.remove(&path);
+                match result {
+                    Ok(entries) => {
+                        self.browser_cache.insert(path, entries);
+                    }
+                    Err(err) => {
+                        self.browser_expanded_paths.remove(&path);
+                        self.push_log("warn", format!("Failed to expand folder: {err}"), false);
+                    }
+                }
+                Task::none()
             }
             Message::NavigateUp => {
                 if let Some(parent) = browser::parent_path(&self.browser_loaded_path) {
@@ -867,6 +1365,9 @@ impl App {
                     self.browser_loaded_path.clone()
                 };
                 self.browser_target_path = target.clone();
+                self.browser_selected_path = None;
+                self.browser_expanded_paths.clear();
+                self.browser_loading_branches.clear();
                 self.browser_cache.remove(&target);
                 self.browser_request_id += 1;
                 self.browser_state = BrowserLoadState::Loading;
@@ -915,28 +1416,121 @@ impl App {
             // Monitor & Log tab
             Message::SetLogFilter(f) => {
                 self.log_filter = f;
+                self.logs_copy_feedback = None;
+                Task::none()
+            }
+            Message::LogModifiersChanged(shift) => {
+                self.log_shift_held = shift;
+                Task::none()
+            }
+            Message::ToggleLogSelection(id) => {
+                self.logs_copy_feedback = None;
+                if self.log_shift_held {
+                    if let Some(anchor) = self.last_selected_log_id {
+                        let visible_ids: Vec<u64> = self
+                            .visible_log_entries()
+                            .into_iter()
+                            .map(|e| e.id)
+                            .collect();
+                        if let (Some(a), Some(b)) = (
+                            visible_ids.iter().position(|&x| x == anchor),
+                            visible_ids.iter().position(|&x| x == id),
+                        ) {
+                            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                            for &vid in &visible_ids[lo..=hi] {
+                                self.selected_log_ids.insert(vid);
+                            }
+                            self.last_selected_log_id = Some(id);
+                            return Task::none();
+                        }
+                    }
+                }
+                if !self.selected_log_ids.remove(&id) {
+                    self.selected_log_ids.insert(id);
+                }
+                self.last_selected_log_id = Some(id);
+                Task::none()
+            }
+            Message::LogTopCountChanged(val) => {
+                self.log_top_count = val;
+                self.logs_copy_feedback = None;
+                Task::none()
+            }
+            Message::SelectTopLogs => {
+                self.logs_copy_feedback = None;
+                let Ok(count) = self.log_top_count.trim().parse::<usize>() else {
+                    return Task::none();
+                };
+                if count == 0 {
+                    return Task::none();
+                }
+                let top_ids: Vec<u64> = self
+                    .visible_log_entries()
+                    .into_iter()
+                    .take(count)
+                    .map(|e| e.id)
+                    .collect();
+                self.selected_log_ids = top_ids.iter().copied().collect();
+                self.last_selected_log_id = top_ids.last().copied();
+                Task::none()
+            }
+            Message::ClearLogSelection => {
+                self.selected_log_ids.clear();
+                self.last_selected_log_id = None;
+                self.logs_copy_feedback = None;
                 Task::none()
             }
             Message::CopyLogsToClipboard => {
-                let text_dump: String = self
-                    .logs
+                let visible = self.visible_log_entries();
+                let any_visible_selected = visible
                     .iter()
+                    .any(|e| self.selected_log_ids.contains(&e.id));
+                let chosen: Vec<&LogEntry> = if any_visible_selected {
+                    visible
+                        .into_iter()
+                        .filter(|e| self.selected_log_ids.contains(&e.id))
+                        .collect()
+                } else {
+                    visible
+                };
+                let count = chosen.len();
+                if count == 0 {
+                    self.logs_copy_feedback = Some("No matching log entries to copy.".to_string());
+                    return Task::none();
+                }
+                let text_dump: String = chosen
+                    .into_iter()
+                    .rev()
                     .map(|l| {
                         let tag = if l.dry_run { "[Test Run] " } else { "" };
                         format!("[{}] [{}] {tag}{}", l.timestamp, l.level.to_uppercase(), l.message)
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
+                self.logs_copy_feedback = Some(format!(
+                    "Copied {count} log {}.",
+                    if count == 1 { "entry" } else { "entries" }
+                ));
                 iced::clipboard::write(text_dump)
             }
-            Message::ClearLogs => {
-                self.logs.clear();
-                self.save_history_task()
+            Message::CopySelectedShortcut => {
+                if self.selected_log_ids.is_empty()
+                    || (self.active_tab == Tab::Transfer && self.bisync_form.editing_title)
+                {
+                    return Task::none();
+                }
+                self.update(Message::CopyLogsToClipboard)
             }
 
             // Saved BiSync schedule actions
             Message::SchedulerTick(now) => self.handle_scheduler_tick(now),
             Message::ToggleSchedule(id) => {
+                if let Some(load_err) = &self.schedule_load_error {
+                    self.scheduler_status = Some(format!(
+                        "Cannot update schedule until the schedule file error is resolved: {load_err}"
+                    ));
+                    return Task::none();
+                }
                 let now = Utc::now();
                 if let Some(job) = self.schedules.iter_mut().find(|j| j.id == id) {
                     if job.enabled {
@@ -954,13 +1548,14 @@ impl App {
             Message::TestRunSchedule(id) => {
                 if let Some(job) = self.schedules.iter().find(|j| j.id == id).cloned() {
                     let req = TransferRequest {
-                        source: job.source,
-                        destination: job.destination,
+                        source: job.source.clone(),
+                        destination: job.destination.clone(),
                         mode: job.mode,
                         dry_run: true,
-                        track_renames: job.track_renames,
+                        track_renames: true,
                         resync: job.needs_resync,
-                        resolve_newer_conflict: job.resolve_newer_conflict,
+                        conflict_resolution: job.conflict_resolution,
+                        excludes: job.active_excludes(),
                     };
                     return self.start_transfer(req, Some(id));
                 }
@@ -969,67 +1564,107 @@ impl App {
             Message::RunScheduleNow(id) => {
                 if let Some(job) = self.schedules.iter().find(|j| j.id == id).cloned() {
                     let req = TransferRequest {
-                        source: job.source,
-                        destination: job.destination,
+                        source: job.source.clone(),
+                        destination: job.destination.clone(),
                         mode: job.mode,
                         dry_run: false,
-                        track_renames: job.track_renames,
+                        track_renames: true,
                         resync: job.needs_resync,
-                        resolve_newer_conflict: job.resolve_newer_conflict,
+                        conflict_resolution: job.conflict_resolution,
+                        excludes: job.active_excludes(),
                     };
                     if let Err(err) = req.validate() {
                         self.scheduler_status = Some(err.to_string());
                         return Task::none();
                     }
                     self.show_confirm_command = false;
-                    self.confirm_modal = Some(ConfirmModal {
-                        bare_remote_warning: is_destructive_bare_root(
-                            req.mode,
-                            &req.source,
-                            &req.destination,
-                        ),
-                        action: ConfirmAction::StartTransfer {
-                            request: req.clone(),
+                    let bare_warning =
+                        is_destructive_bare_root(req.mode, &req.source, &req.destination);
+                    self.confirm_modal = Some(start_transfer_confirm_modal(
+                        req.clone(),
+                        bare_warning,
+                        ConfirmAction::StartTransfer {
+                            request: Box::new(req),
                             schedule_id: Some(id),
                             save_profile: None,
                         },
-                        request: req,
-                    });
+                    ));
                 }
                 Task::none()
             }
             Message::EditSchedule(id) => {
+                if self.active_transfer.is_some() {
+                    return Task::none();
+                }
                 if let Some(job) = self.schedules.iter().find(|j| j.id == id) {
-                    let (is_daily, interval_minutes, daily_hour, daily_minute) = match job.schedule {
-                        ScheduleKind::Interval { minutes } => {
-                            (false, minutes.to_string(), "22".to_string(), "00".to_string())
+                    let (interval_value, interval_is_hours) = match job.schedule {
+                        ScheduleKind::Interval { minutes } if minutes >= 60 && minutes % 60 == 0 => {
+                            ((minutes / 60).to_string(), true)
                         }
-                        ScheduleKind::Daily { hour, minute } => {
-                            (true, "60".to_string(), format!("{hour:02}"), format!("{minute:02}"))
-                        }
+                        ScheduleKind::Interval { minutes } => (minutes.to_string(), false),
+                        ScheduleKind::Daily { .. } => ("15".to_string(), false),
                     };
                     self.bisync_form = BiSyncForm {
                         editing_id: Some(id),
                         name: job.name.clone(),
+                        editing_title: false,
+                        title_draft: String::new(),
+                        name_edited_manually: true,
                         source: job.source.clone(),
                         destination: job.destination.clone(),
-                        track_renames: job.track_renames,
-                        resolve_newer_conflict: job.resolve_newer_conflict,
-                        is_daily,
-                        interval_minutes,
-                        daily_hour,
-                        daily_minute,
+                        conflict_resolution: job.conflict_resolution,
+                        ignore_items: if job.ignore_items.is_empty() {
+                            default_ignore_items()
+                        } else {
+                            job.ignore_items.clone()
+                        },
+                        interval_value,
+                        interval_is_hours,
+                        open_dropdown: None,
+                        adding_ignore: false,
+                        new_ignore_input: String::new(),
                         error: None,
                     };
+                    self.save_pipeline = SavePipelineStage::Idle;
                 }
                 Task::none()
             }
             Message::DeleteSchedule(id) => {
-                if self.bisync_form.editing_id == Some(id) {
-                    self.bisync_form = BiSyncForm::default();
+                if let Some(load_err) = &self.schedule_load_error {
+                    self.scheduler_status = Some(format!(
+                        "Cannot delete schedule until the schedule file error is resolved: {load_err}"
+                    ));
+                    return Task::none();
                 }
-                self.schedules.retain(|j| j.id != id);
-                self.save_schedules_task()
+                if self
+                    .active_transfer
+                    .as_ref()
+                    .is_some_and(|a| a.schedule_id == Some(id))
+                {
+                    self.scheduler_status = Some(
+                        "Cannot delete this schedule while it is actively syncing. Stop the transfer first."
+                            .to_string(),
+                    );
+                    return Task::none();
+                }
+                let Some(job) = self.schedules.iter().find(|j| j.id == id) else {
+                    return Task::none();
+                };
+                self.show_confirm_command = false;
+                self.confirm_modal = Some(ConfirmModal {
+                    title: format!("Delete Schedule '{}'?", job.name),
+                    summary: format!(
+                        "This will stop automatic BiSync between '{}' and '{}' and remove this saved schedule.",
+                        job.source, job.destination
+                    ),
+                    awareness_text: "I understand this saved schedule will be permanently deleted (your actual files will not be deleted).".to_string(),
+                    proceed_label: "Yes, Delete Schedule".to_string(),
+                    acknowledged: false,
+                    request: None,
+                    bare_remote_warning: false,
+                    action: ConfirmAction::DeleteSchedule { id },
+                });
+                Task::none()
             }
             Message::SchedulesSaved(seq, res) => {
                 self.schedule_saved_seq = self.schedule_saved_seq.max(seq);
@@ -1078,18 +1713,29 @@ impl App {
                 self.mount_config.auto_mount = enabled;
                 self.save_mount_config_task()
             }
-            Message::ToggleMountCommand => {
-                self.show_mount_command = !self.show_mount_command;
-                Task::none()
-            }
             Message::StartMount => {
                 let save = self.save_mount_config_task();
                 let start = self.start_mount();
                 Task::batch([save, start])
             }
             Message::StopMount => {
-                self.cancel_mount_if_any();
-                self.push_log("info", "[Mount] Unmounting cloud drive...", false);
+                let Some(active) = &self.active_mount else {
+                    return Task::none();
+                };
+                self.show_confirm_command = false;
+                self.confirm_modal = Some(ConfirmModal {
+                    title: "Unmount Cloud Drive?".to_string(),
+                    summary: format!(
+                        "This will disconnect '{}' from '{}'.",
+                        active.remote_path, active.mount_point
+                    ),
+                    awareness_text: "I understand any open files inside the mounted folder may fail to save if I unmount now.".to_string(),
+                    proceed_label: "Yes, Unmount".to_string(),
+                    acknowledged: false,
+                    request: None,
+                    bare_remote_warning: false,
+                    action: ConfirmAction::UnmountDrive,
+                });
                 Task::none()
             }
             Message::OpenMountedFolder => {
@@ -1129,10 +1775,17 @@ impl App {
             }
         };
 
+        let footer = self.view_footer();
         container(
-            column![top_bar, rule::Rule::horizontal(1), body]
-                .spacing(12)
-                .padding(16),
+            column![
+                top_bar,
+                rule::Rule::horizontal(1),
+                container(body).width(Length::Fill).height(Length::Fill),
+                rule::Rule::horizontal(1),
+                footer,
+            ]
+            .spacing(10)
+            .padding([12, 16]),
         )
         .width(Length::Fill)
         .height(Length::Fill)
@@ -1142,20 +1795,34 @@ impl App {
     fn view_top_bar(&self) -> Element<'_, Message> {
         let tab_btn = |label: &'static str, tab: Tab, tip: &'static str| {
             let is_active = self.active_tab == tab;
-            theme::with_tooltip(
+            let underline_color = if is_active {
+                theme::ACCENT_PRIMARY
+            } else {
+                Color::TRANSPARENT
+            };
+            let btn = column![
                 button(text(label).size(14))
                     .on_press(Message::SelectTab(tab))
                     .style(theme::tab_button(is_active))
                     .padding([6, 12]),
-                tip,
-            )
+                container(iced::widget::Space::new(Length::Fill, 2))
+                    .width(Length::Fixed(48.0))
+                    .height(Length::Fixed(2.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(underline_color)),
+                        ..Default::default()
+                    }),
+            ]
+            .spacing(2)
+            .align_x(Alignment::Center);
+            theme::with_tooltip(btn, tip)
         };
 
         let tabs = row![
             tab_btn("BiSync", Tab::Transfer, "Two-way sync and automatic schedules between Folder 1 and Folder 2."),
             tab_btn("Mount", Tab::Mount, "Connect a cloud folder so you can browse and open it directly in your file manager."),
             tab_btn("Browse", Tab::Browser, "Explore local and cloud folders."),
-            tab_btn("Activity & Logs", Tab::Monitor, "View live transfer progress and saved session logs."),
+            tab_btn("Logs", Tab::Monitor, "View live transfer progress and saved session logs."),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -1219,6 +1886,32 @@ impl App {
         .into()
     }
 
+    fn view_footer(&self) -> Element<'_, Message> {
+        let active_count = self.schedules.iter().filter(|s| s.enabled).count();
+        let auto_sync_text = if active_count == 0 {
+            "Auto-sync: no active schedules".to_string()
+        } else if active_count == 1 {
+            "Auto-sync: 1 active schedule".to_string()
+        } else {
+            format!("Auto-sync: {active_count} active schedules")
+        };
+
+        let mount_text = if let Some(m) = &self.active_mount {
+            format!("Mounted: {} -> {}", m.remote_path, m.mount_point)
+        } else {
+            "No cloud drive mounted".to_string()
+        };
+
+        row![
+            text(auto_sync_text).size(12).color(theme::TEXT_MUTED),
+            iced::widget::horizontal_space(),
+            text(mount_text).size(12).color(theme::TEXT_MUTED),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
+    }
+
     fn start_transfer(&mut self, request: TransferRequest, schedule_id: Option<Uuid>) -> Task<Message> {
         if self.active_transfer.is_some() {
             let msg = "A transfer is already running. Wait for it to finish or click Stop first.";
@@ -1232,7 +1925,8 @@ impl App {
         }
 
         self.transfer_error = None;
-        self.last_run_summary = None;
+        self.bisync_form.editing_title = false;
+        self.bisync_form.open_dropdown = None;
         let preview = request.preview_string();
         let dry_run = request.dry_run;
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -1244,13 +1938,18 @@ impl App {
                 .map(|j| j.revision)
         });
 
+        self.next_transfer_id += 1;
+        let transfer_id = self.next_transfer_id;
         self.active_transfer = Some(ActiveTransfer {
+            id: transfer_id,
             pid: 0,
+            request: request.clone(),
             command_preview: preview.clone(),
             dry_run,
             stats: RcloneStats::default(),
             schedule_id,
             schedule_revision,
+            detected_lock_file: None,
             recent_highlights: VecDeque::with_capacity(MAX_SUMMARY_HIGHLIGHTS),
             cancel_tx,
         });
@@ -1297,6 +1996,11 @@ impl App {
                             Some(obj) if !obj.is_empty() => format!("{obj}: {msg}"),
                             _ => msg,
                         };
+                        if let Some(lock_path) = extract_bisync_lock_path(&full) {
+                            if let Some(active) = &mut self.active_transfer {
+                                active.detected_lock_file = Some(lock_path);
+                            }
+                        }
                         if matches!(level.as_str(), "error" | "warn" | "warning" | "notice")
                             || full.contains("Copied")
                             || full.contains("Moved")
@@ -1324,6 +2028,19 @@ impl App {
             } => {
                 let finished = self.active_transfer.take();
                 let success = !cancelled && exit_code == Some(0);
+                match self.save_pipeline.clone() {
+                    SavePipelineStage::SavedAndTesting { job_id } if dry_run => {
+                        if success {
+                            self.save_pipeline = SavePipelineStage::ReadyToSync { job_id };
+                        } else {
+                            self.save_pipeline = SavePipelineStage::Idle;
+                        }
+                    }
+                    SavePipelineStage::Syncing { .. } if !dry_run => {
+                        self.save_pipeline = SavePipelineStage::Idle;
+                    }
+                    _ => {}
+                }
                 let summary = if cancelled {
                     "Stopped by user".to_string()
                 } else if success {
@@ -1348,17 +2065,6 @@ impl App {
                     .and_then(|f| f.schedule_id)
                     .and_then(|sid| self.schedules.iter().find(|j| j.id == sid))
                     .map(|j| j.name.clone());
-                self.last_run_summary = Some(RunSummary {
-                    dry_run,
-                    success,
-                    cancelled,
-                    headline: summary.clone(),
-                    schedule_name: schedule_name.clone(),
-                    highlights: finished
-                        .as_ref()
-                        .map(|f| f.recent_highlights.iter().cloned().collect())
-                        .unwrap_or_default(),
-                });
 
                 let mut tasks = vec![self.save_history_task()];
                 let needs_baseline_rebuild = !dry_run
@@ -1368,7 +2074,6 @@ impl App {
                         f.recent_highlights.iter().any(|h| {
                             let lower = h.to_lowercase();
                             lower.contains("cannot find prior")
-                                || lower.contains("prior lock file")
                                 || lower.contains("must run --resync")
                         })
                     });
@@ -1376,14 +2081,18 @@ impl App {
                     let expected_rev = finished.as_ref().and_then(|f| f.schedule_revision);
                     let now = Utc::now();
                     if let Some(job) = self.schedules.iter_mut().find(|j| j.id == sched_id) {
-                        job.last_run = Some(now);
-                        job.last_status = Some(summary.clone());
-                        if !dry_run && success {
-                            job.needs_resync = false;
-                        } else if needs_baseline_rebuild {
-                            job.needs_resync = true;
-                        }
                         if expected_rev == Some(job.revision) {
+                            job.last_run = Some(now);
+                            job.last_status = Some(summary.clone());
+                            if !dry_run && success {
+                                job.needs_resync = false;
+                            } else if needs_baseline_rebuild {
+                                job.needs_resync = true;
+                            }
+                            job.advance_next_run(now);
+                        } else if matches!(job.schedule, ScheduleKind::Interval { .. })
+                            && job.next_run.is_some_and(|n| n <= now)
+                        {
                             job.advance_next_run(now);
                         }
                     }
@@ -1395,6 +2104,40 @@ impl App {
                         "BiSync baseline will be rebuilt automatically on the next run.",
                         dry_run,
                     );
+                }
+
+                if !success && !cancelled {
+                    if let Some(f) = &finished {
+                        if let Some(lock_path) = &f.detected_lock_file {
+                            match inspect_stale_bisync_lock(lock_path) {
+                                Ok(LockCheck::Stale) if self.confirm_modal.is_none() => {
+                                    self.show_confirm_command = false;
+                                    self.confirm_modal = Some(ConfirmModal {
+                                        title: "Stale BiSync Lock Found".to_string(),
+                                        summary: format!(
+                                            "A previous BiSync run was interrupted and left a lock file behind (no active rclone process holds it): {lock_path}"
+                                        ),
+                                        awareness_text: "I understand the previous sync did not finish cleanly and want to remove the stale lock file and retry BiSync.".to_string(),
+                                        proceed_label: "Remove Lock & Retry".to_string(),
+                                        acknowledged: false,
+                                        request: None,
+                                        bare_remote_warning: false,
+                                        action: ConfirmAction::ClearStaleLock {
+                                            lock_path: lock_path.clone(),
+                                            retry_request: Box::new(f.request.clone()),
+                                            schedule_id: f.schedule_id,
+                                        },
+                                    });
+                                }
+                                Ok(LockCheck::ActivePid(pid)) => {
+                                    self.transfer_error = Some(format!(
+                                        "Another rclone bisync process (PID {pid}) is still running for this folder."
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 }
 
                 // Send a native KDE Plasma notification for real transfers, scheduled runs, or when in tray.
@@ -1424,14 +2167,6 @@ impl App {
                     .and_then(|f| f.schedule_id)
                     .and_then(|sid| self.schedules.iter().find(|j| j.id == sid))
                     .map(|j| j.name.clone());
-                self.last_run_summary = Some(RunSummary {
-                    dry_run,
-                    success: false,
-                    cancelled: false,
-                    headline: format!("Failed to start: {err}"),
-                    schedule_name: schedule_name.clone(),
-                    highlights: Vec::new(),
-                });
 
                 let mut tasks = vec![self.save_history_task()];
                 if let Some(sched_id) = failed.as_ref().and_then(|f| f.schedule_id) {
@@ -1506,7 +2241,8 @@ impl App {
                 Task::none()
             }
             MountEvent::Log(line) => {
-                self.push_log("info", format!("[Mount] {line}"), false);
+                let level = classify_mount_log_level(&line);
+                self.push_log(level, format!("[Mount] {line}"), false);
                 Task::none()
             }
             MountEvent::Stopped {
@@ -1519,12 +2255,17 @@ impl App {
                 } else if exit_code == Some(0) {
                     "Mount stopped cleanly.".to_string()
                 } else {
-                    "Cloud drive disconnected unexpectedly. Check Activity & Logs for details.".to_string()
+                    "Cloud drive disconnected unexpectedly. Check Logs for details.".to_string()
                 };
-                if !cancelled && exit_code != Some(0) {
+                let unexpected = !cancelled && exit_code != Some(0);
+                if unexpected {
                     self.mount_error = Some(msg.clone());
                 }
-                self.push_log("info", format!("[Mount] {msg}"), false);
+                self.push_log(
+                    if unexpected { "error" } else { "info" },
+                    format!("[Mount] {msg}"),
+                    false,
+                );
                 let save_task = self.save_history_task();
                 if self.ready_to_exit() {
                     return Task::batch([save_task, iced::exit()]);
@@ -1605,9 +2346,10 @@ impl App {
             destination: job.destination.clone(),
             mode: job.mode,
             dry_run: false,
-            track_renames: job.track_renames,
+            track_renames: true,
             resync: job.needs_resync,
-            resolve_newer_conflict: job.resolve_newer_conflict,
+            conflict_resolution: job.conflict_resolution,
+            excludes: job.active_excludes(),
         };
         let id = job.id;
         self.push_log("info", format!("[Scheduler] Running schedule '{job_name}'"), false);
@@ -1616,43 +2358,35 @@ impl App {
 
     fn build_job_from_form(&self) -> Result<ScheduledJob, String> {
         let form = &self.bisync_form;
+        let excludes = form.active_excludes();
         let test_req = TransferRequest {
             source: form.source.clone(),
             destination: form.destination.clone(),
             mode: TransferMode::BiSync,
             dry_run: false,
-            track_renames: form.track_renames,
+            track_renames: true,
             resync: true,
-            resolve_newer_conflict: form.resolve_newer_conflict,
+            conflict_resolution: form.conflict_resolution,
+            excludes: excludes.clone(),
         };
         test_req.validate().map_err(|e| e.to_string())?;
 
-        let schedule_kind = if form.is_daily {
-            let h = form
-                .daily_hour
-                .trim()
-                .parse::<u8>()
-                .map_err(|_| "Hour must be a number between 0 and 23.".to_string())?;
-            let m = form
-                .daily_minute
-                .trim()
-                .parse::<u8>()
-                .map_err(|_| "Minute must be a number between 0 and 59.".to_string())?;
-            if h > 23 || m > 59 {
-                return Err("Hour (0–23) or minute (0–59) is out of range.".to_string());
-            }
-            ScheduleKind::Daily { hour: h, minute: m }
+        let raw_val = form
+            .interval_value
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "Schedule interval must be a positive number.".to_string())?;
+        if raw_val == 0 {
+            return Err("Schedule interval must be at least 1.".to_string());
+        }
+        let mins = if form.interval_is_hours {
+            raw_val
+                .checked_mul(60)
+                .ok_or_else(|| "Schedule interval is too large.".to_string())?
         } else {
-            let mins = form
-                .interval_minutes
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| "Interval minutes must be a positive number.".to_string())?;
-            if mins == 0 {
-                return Err("Interval must be at least 1 minute.".to_string());
-            }
-            ScheduleKind::Interval { minutes: mins }
+            raw_val
         };
+        let schedule_kind = ScheduleKind::Interval { minutes: mins };
 
         let now = Utc::now();
         try_compute_next_run(schedule_kind, now)?;
@@ -1673,19 +2407,23 @@ impl App {
             if let Some(mut updated) = self.schedules.iter().find(|j| j.id == edit_id).cloned() {
                 let paths_changed =
                     updated.source != form.source || updated.destination != form.destination;
+                let filters_changed = updated.active_excludes() != excludes;
+                let schedule_changed = updated.schedule != schedule_kind;
                 updated.name = name;
                 updated.source = form.source.clone();
                 updated.destination = form.destination.clone();
                 updated.mode = TransferMode::BiSync;
-                updated.track_renames = form.track_renames;
-                updated.resolve_newer_conflict = form.resolve_newer_conflict;
-                if paths_changed {
+                updated.track_renames = true;
+                updated.conflict_resolution = form.conflict_resolution;
+                updated.ignore_items = form.ignore_items.clone();
+                if paths_changed || filters_changed {
                     updated.needs_resync = true;
                 }
                 updated.schedule = schedule_kind;
-                updated.enabled = true;
                 updated.bump_revision();
-                updated.advance_next_run(now);
+                if schedule_changed || updated.next_run.is_none() {
+                    updated.advance_next_run(now);
+                }
                 return Ok(updated);
             }
         }
@@ -1698,8 +2436,9 @@ impl App {
             schedule_kind,
             now,
         )?;
-        job.track_renames = form.track_renames;
-        job.resolve_newer_conflict = form.resolve_newer_conflict;
+        job.track_renames = true;
+        job.conflict_resolution = form.conflict_resolution;
+        job.ignore_items = form.ignore_items.clone();
         Ok(job)
     }
 
@@ -1723,12 +2462,19 @@ impl App {
         })
     }
 
+    fn visible_log_entries(&self) -> Vec<&LogEntry> {
+        match self.active_tab {
+            Tab::Transfer => monitor_view::filtered_bisync_logs(self),
+            Tab::Mount => monitor_view::filtered_mount_logs(self),
+            _ => monitor_view::filtered_visible_logs(self),
+        }
+    }
+
     fn save_history_task(&mut self) -> Task<Message> {
         self.history_save_seq += 1;
         let seq = self.history_save_seq;
         let logs: Vec<LogEntry> = self.logs.iter().cloned().collect();
-        let summary = self.last_run_summary.clone();
-        Task::perform(save_history(seq, logs, summary), move |res| {
+        Task::perform(save_history(seq, logs), move |res| {
             Message::HistorySaved(seq, res)
         })
     }
@@ -1778,7 +2524,9 @@ impl App {
             target,
             selected_remote: selected_remote.clone(),
             current_path: current_path.clone(),
-            new_subfolder_name: String::new(),
+            selected_path: None,
+            expanded_paths: HashSet::new(),
+            loading_branches: HashSet::new(),
             loading: false,
             error: None,
         });
@@ -1814,6 +2562,9 @@ impl App {
         if let Some(picker) = &mut self.remote_picker {
             picker.selected_remote = selected_remote;
             picker.current_path = path.clone();
+            picker.selected_path = None;
+            picker.expanded_paths.clear();
+            picker.loading_branches.clear();
             picker.error = None;
             picker.loading = !is_cached;
         }
@@ -1865,14 +2616,17 @@ impl App {
 
     pub fn push_log(&mut self, level: &str, message: impl Into<String>, dry_run: bool) {
         if self.logs.len() >= MAX_LOG_ENTRIES {
-            self.logs.pop_front();
+            if let Some(evicted) = self.logs.pop_front() {
+                self.selected_log_ids.remove(&evicted.id);
+                if self.last_selected_log_id == Some(evicted.id) {
+                    self.last_selected_log_id = None;
+                }
+            }
         }
-        self.logs.push_back(LogEntry {
-            timestamp: now_hms(),
-            level: level.to_string(),
-            message: message.into(),
-            dry_run,
-        });
+        let mut entry = LogEntry::new(now_hms(), level, message, dry_run);
+        entry.id = self.next_log_id;
+        self.next_log_id += 1;
+        self.logs.push_back(entry);
     }
 }
 
@@ -1949,15 +2703,202 @@ pub fn format_eta(eta: Option<f64>) -> String {
     }
 }
 
+pub fn short_folder_name(path: &str, fallback: &str) -> String {
+    let trimmed = path.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return fallback.to_string();
+    }
+    let after_remote = trimmed
+        .split_once(':')
+        .map(|(_, rest)| rest.trim_start_matches('/'))
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(trimmed);
+    after_remote
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(after_remote)
+        .to_string()
+}
+
+pub fn auto_bisync_title(source: &str, destination: &str) -> String {
+    format!(
+        "BiSync {} & {}",
+        short_folder_name(source, "Folder 1"),
+        short_folder_name(destination, "Folder 2"),
+    )
+}
+
 fn default_profile_name(source: &str, destination: &str) -> String {
-    let short = |path: &str| -> String {
-        let trimmed = path.trim().trim_end_matches('/');
-        trimmed
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(trimmed)
-            .to_string()
+    auto_bisync_title(source, destination)
+}
+
+fn start_transfer_confirm_modal(
+    req: TransferRequest,
+    bare_remote_warning: bool,
+    action: ConfirmAction,
+) -> ConfirmModal {
+    let conflict_note = match req.conflict_resolution {
+        ConflictResolution::Newer => {
+            "and on conflict the older copy is permanently replaced by the newer file"
+        }
+        ConflictResolution::Path1 => {
+            "and on conflict Folder 1 permanently overwrites Folder 2"
+        }
+        ConflictResolution::Path2 => {
+            "and on conflict Folder 2 permanently overwrites Folder 1"
+        }
+        ConflictResolution::KeepBoth => "and on conflict both versions are kept",
     };
-    format!("{} <-> {}", short(source), short(destination))
+    let awareness_text = if bare_remote_warning {
+        format!(
+            "I understand this targets the top-level cloud root (modifying or deleting files across my entire drive), mirrors new/updated/deleted files, {conflict_note}."
+        )
+    } else {
+        format!(
+            "I understand two-way BiSync mirrors new, updated, and deleted files between Folder 1 and Folder 2, {conflict_note}."
+        )
+    };
+    ConfirmModal {
+        title: "Confirm Two-Way BiSync".to_string(),
+        summary: "Two-way BiSync will keep Folder 1 and Folder 2 identical in both directions."
+            .to_string(),
+        awareness_text: awareness_text.to_string(),
+        proceed_label: "Yes, Start BiSync".to_string(),
+        acknowledged: false,
+        request: Some(req),
+        bare_remote_warning,
+        action,
+    }
+}
+
+/// Classifies verbose `rclone mount -v` log lines so background VFS cache
+/// maintenance stays out of the default `Activity` view while remaining visible
+/// under `All (incl. Debug)`.
+fn classify_mount_log_level(line: &str) -> &'static str {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("vfs cache: cleaned:") {
+        "debug"
+    } else if lower.contains("error") {
+        "error"
+    } else if lower.contains("warning") || lower.contains("notice") {
+        "warn"
+    } else {
+        "info"
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LockCheck {
+    Stale,
+    ActivePid(String),
+}
+
+fn extract_bisync_lock_path(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    let marker = "prior lock file found:";
+    let idx = lower.find(marker)?;
+    let rest = line[idx + marker.len()..].trim();
+    let first_line = rest.lines().next()?.trim();
+    let trimmed = first_line.trim_matches(|c| c == '"' || c == '\'');
+    trimmed
+        .ends_with(".lck")
+        .then(|| trimmed.to_string())
+}
+
+fn inspect_stale_bisync_lock(lock_path: &str) -> Result<LockCheck, ()> {
+    let path = std::path::Path::new(lock_path);
+    if !lock_path.ends_with(".lck") || !path.is_file() {
+        return Err(());
+    }
+    let content = std::fs::read_to_string(path).map_err(|_| ())?;
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
+        if let Some(pid) = json.get("PID").and_then(|v| v.as_str()) {
+            let pid_trimmed = pid.trim();
+            if !pid_trimmed.is_empty() && pid_trimmed.chars().all(|c| c.is_ascii_digit()) {
+                let comm_path = format!("/proc/{pid_trimmed}/comm");
+                if let Ok(comm) = std::fs::read_to_string(comm_path) {
+                    if comm.trim().eq_ignore_ascii_case("rclone") {
+                        return Ok(LockCheck::ActivePid(pid_trimmed.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(LockCheck::Stale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_bisync_lock_path_parses_notice_line() {
+        let line = "Failed to bisync: prior lock file found: /home/juangz/.cache/rclone/bisync/home_juangz_Documents..goog_Documents.lck \nTip: ...";
+        assert_eq!(
+            extract_bisync_lock_path(line).as_deref(),
+            Some("/home/juangz/.cache/rclone/bisync/home_juangz_Documents..goog_Documents.lck")
+        );
+        assert_eq!(extract_bisync_lock_path("normal log line"), None);
+    }
+
+    #[test]
+    fn start_transfer_confirm_modal_requires_awareness_acknowledgement() {
+        let req = TransferRequest {
+            source: "/tmp/a".to_string(),
+            destination: "goog:Backup".to_string(),
+            mode: TransferMode::BiSync,
+            dry_run: false,
+            track_renames: false,
+            resync: false,
+            conflict_resolution: ConflictResolution::Newer,
+            excludes: Vec::new(),
+        };
+        let modal = start_transfer_confirm_modal(
+            req.clone(),
+            false,
+            ConfirmAction::StartTransfer {
+                request: Box::new(req),
+                schedule_id: None,
+                save_profile: None,
+            },
+        );
+        assert!(!modal.acknowledged);
+        assert!(!modal.awareness_text.is_empty());
+    }
+
+    #[test]
+    fn classify_mount_log_level_separates_vfs_cache_noise() {
+        assert_eq!(
+            classify_mount_log_level(
+                "2026/11/28 23:45:00 INFO  : vfs cache: cleaned: objects 0 (was 0) in use 0, to upload 0, uploading 0, total size 0 (was 0)"
+            ),
+            "debug"
+        );
+        assert_eq!(
+            classify_mount_log_level("2026/11/28 23:45:10 ERROR : IO error: permission denied"),
+            "error"
+        );
+        assert_eq!(
+            classify_mount_log_level("2026/11/28 23:45:12 NOTICE: cache warming up"),
+            "warn"
+        );
+        assert_eq!(
+            classify_mount_log_level("2026/11/28 23:45:15 INFO  : notes.md: Copied (new)"),
+            "info"
+        );
+    }
+
+    #[test]
+    fn auto_bisync_title_formats_defaults_and_paths() {
+        assert_eq!(auto_bisync_title("", ""), "BiSync Folder 1 & Folder 2");
+        assert_eq!(
+            auto_bisync_title("/home/juangz/Documents", "goog:Backup"),
+            "BiSync Documents & Backup"
+        );
+        assert_eq!(
+            auto_bisync_title("/home/juangz/Projects/", ""),
+            "BiSync Projects & Folder 2"
+        );
+    }
 }

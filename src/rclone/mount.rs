@@ -1,7 +1,9 @@
 //! Orphan-safe `rclone mount` lifecycle, persistent mount config, and FUSE unmount helpers.
 
 use crate::rclone::browser::is_remote_path;
-use crate::rclone::command::{find_rclone_binary, shell_quote};
+use crate::rclone::command::find_rclone_binary;
+#[cfg(test)]
+use crate::rclone::command::shell_quote;
 use directories::ProjectDirs;
 use iced::futures::SinkExt;
 use serde::{Deserialize, Serialize};
@@ -65,6 +67,7 @@ pub fn build_mount_args(remote_path: &str, mount_point: &str) -> Vec<String> {
 }
 
 /// Returns a shell-quoted preview string for `rclone mount`.
+#[cfg(test)]
 pub fn mount_preview_string(remote_path: &str, mount_point: &str) -> String {
     let mut parts = Vec::with_capacity(8);
     parts.push("rclone".to_string());

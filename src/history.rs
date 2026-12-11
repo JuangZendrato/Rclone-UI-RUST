@@ -9,29 +9,47 @@ use std::sync::OnceLock;
 pub const MAX_PERSISTED_LOGS: usize = 1_000;
 
 /// A single timestamped entry in the log ring buffer.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntry {
+    #[serde(skip)]
+    pub id: u64,
     pub timestamp: String,
     pub level: String,
     pub message: String,
     pub dry_run: bool,
 }
 
-/// Summary of the most recently completed transfer/dry-run shown inline on Transfer.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunSummary {
-    pub dry_run: bool,
-    pub success: bool,
-    pub cancelled: bool,
-    pub headline: String,
-    pub schedule_name: Option<String>,
-    pub highlights: Vec<String>,
+impl LogEntry {
+    /// Creates a log entry with runtime `id: 0` (assigned by `App`).
+    pub fn new(
+        timestamp: impl Into<String>,
+        level: impl Into<String>,
+        message: impl Into<String>,
+        dry_run: bool,
+    ) -> Self {
+        Self {
+            id: 0,
+            timestamp: timestamp.into(),
+            level: level.into(),
+            message: message.into(),
+            dry_run,
+        }
+    }
 }
+
+impl PartialEq for LogEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.timestamp == other.timestamp
+            && self.level == other.level
+            && self.message == other.message
+            && self.dry_run == other.dry_run
+    }
+}
+
+impl Eq for LogEntry {}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedHistory {
-    #[serde(default)]
-    last_summary: Option<RunSummary>,
     #[serde(default)]
     logs: Vec<LogEntry>,
 }
@@ -46,16 +64,16 @@ fn save_lock() -> &'static tokio::sync::Mutex<u64> {
     HISTORY_SAVE_LOCK.get_or_init(|| tokio::sync::Mutex::new(0))
 }
 
-/// Loads persisted logs and last run summary from `~/.local/share/rclone-ui-rust/history.json`.
-pub fn load_history_sync() -> (VecDeque<LogEntry>, Option<RunSummary>) {
+/// Loads persisted logs from `~/.local/share/rclone-ui-rust/history.json`.
+pub fn load_history_sync() -> VecDeque<LogEntry> {
     let Some(path) = history_file_path() else {
-        return (VecDeque::new(), None);
+        return VecDeque::new();
     };
     let Ok(bytes) = std::fs::read(&path) else {
-        return (VecDeque::new(), None);
+        return VecDeque::new();
     };
     let parsed: PersistedHistory = serde_json::from_slice(&bytes).unwrap_or_default();
-    let logs: VecDeque<LogEntry> = parsed
+    parsed
         .logs
         .into_iter()
         .rev()
@@ -63,16 +81,11 @@ pub fn load_history_sync() -> (VecDeque<LogEntry>, Option<RunSummary>) {
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
-        .collect();
-    (logs, parsed.last_summary)
+        .collect()
 }
 
-/// Atomically persists the latest logs (up to `MAX_PERSISTED_LOGS`) and optional `RunSummary`.
-pub async fn save_history(
-    seq: u64,
-    logs: Vec<LogEntry>,
-    last_summary: Option<RunSummary>,
-) -> Result<(), String> {
+/// Atomically persists the latest logs (up to `MAX_PERSISTED_LOGS`).
+pub async fn save_history(seq: u64, logs: Vec<LogEntry>) -> Result<(), String> {
     let mut last_seq = save_lock().lock().await;
     if seq <= *last_seq {
         return Ok(());
@@ -92,10 +105,7 @@ pub async fn save_history(
         logs
     };
 
-    let payload = PersistedHistory {
-        last_summary,
-        logs: trimmed_logs,
-    };
+    let payload = PersistedHistory { logs: trimmed_logs };
     let tmp_path = path.with_extension("json.tmp");
     let data = serde_json::to_vec_pretty(&payload)
         .map_err(|e| format!("Failed to serialize history: {e}"))?;
@@ -127,28 +137,12 @@ mod tests {
 
     #[test]
     fn roundtrips_persisted_history_json() {
-        let history = PersistedHistory {
-            last_summary: Some(RunSummary {
-                dry_run: false,
-                success: true,
-                cancelled: false,
-                headline: "Transfer completed successfully".into(),
-                schedule_name: Some("Daily Backup".into()),
-                highlights: vec!["doc.pdf: Copied (new)".into()],
-            }),
-            logs: vec![LogEntry {
-                timestamp: "12:00:00".into(),
-                level: "info".into(),
-                message: "Transfer completed successfully".into(),
-                dry_run: false,
-            }],
-        };
+        let mut entry = LogEntry::new("12:00:00", "info", "Transfer completed successfully", false);
+        entry.id = 42;
+        let history = PersistedHistory { logs: vec![entry] };
         let json = serde_json::to_string(&history).expect("serialize");
         let parsed: PersistedHistory = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed.logs.len(), 1);
-        assert_eq!(
-            parsed.last_summary.as_ref().map(|s| s.headline.as_str()),
-            Some("Transfer completed successfully")
-        );
+        assert_eq!(parsed.logs[0], history.logs[0]);
     }
 }
